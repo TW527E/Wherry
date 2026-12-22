@@ -7,7 +7,7 @@ import ipaddr from 'ipaddr.js';
 import type { HttpOptions, HttpResponse, Transport } from '../types.js';
 
 export class HttpError extends Error {
-  constructor(message: string, public status?: number, public retryAfter?: number, public uncertain = false) {
+  constructor(message: string, public status?: number, public retryAfter?: number, public uncertain = false, public transient = false) {
     super(message);
     this.name = 'HttpError';
   }
@@ -20,14 +20,9 @@ export function isPublicAddress(input: string): boolean {
   try {
     const parsed = ipaddr.process(input.replace(/^\[|\]$/g, ''));
     if (parsed.range() !== 'unicast') return false;
-    if (parsed.kind() === 'ipv4') {
-      const parts = parsed.toByteArray();
-      if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return false;
-    }
-    if (parsed.kind() === 'ipv6') {
-      const first = parsed.toByteArray()[0]!;
-      if (first < 0x20 || first > 0x3f) return false;
-    }
+    const bytes = parsed.toByteArray();
+    if (parsed.kind() === 'ipv4' && bytes[0] === 192 && bytes[1] === 0 && bytes[2] === 0) return false;
+    if (parsed.kind() === 'ipv6' && (bytes[0]! < 0x20 || bytes[0]! > 0x3f)) return false;
     return true;
   } catch { return false; }
 }
@@ -45,15 +40,18 @@ export async function validatePublicUrl(input: string, resolver: Resolver = defa
   let addresses: Array<{ address: string; family: number }>;
   if (ipaddr.isValid(hostname)) addresses = [{ address: hostname, family: ipaddr.parse(hostname).kind() === 'ipv4' ? 4 : 6 }];
   else {
-    try { addresses = await resolver(hostname); } catch { throw new HttpError('External hostname resolution failed'); }
+    try { addresses = await resolver(hostname); }
+    catch { throw new HttpError('External hostname resolution failed', undefined, undefined, false, true); }
   }
   if (!addresses.length || addresses.some(a => !isPublicAddress(a.address))) throw new HttpError('Private, loopback, reserved and metadata addresses are blocked');
   return { url, addresses };
 }
 
-const unzip = promisify(gunzip), unflate = promisify(inflate), unbrotli = promisify(brotliDecompress);
-const secretHeader = (headers: Record<string, string>): boolean => Object.keys(headers).some(key => /^(authorization|cookie|x-api-key)$/i.test(key));
-const mutation = (method: string): boolean => !['GET', 'HEAD', 'OPTIONS'].includes(method);
+const decoders: Record<string, (buf: Uint8Array, opts: { maxOutputLength: number }) => Promise<Buffer>> = {
+  gzip: promisify(gunzip), deflate: promisify(inflate), br: promisify(brotliDecompress),
+};
+const secretHeader = (headers: Record<string, string>): boolean => Object.keys(headers).some(k => /^(authorization|cookie|x-api-key)$/i.test(k));
+const isMutation = (method: string): boolean => !['GET', 'HEAD', 'OPTIONS'].includes(method);
 
 export class SafeHttp implements Transport {
   constructor(private readonly resolver: Resolver = defaultResolver) {}
@@ -71,55 +69,47 @@ export class SafeHttp implements Transport {
     headers['user-agent'] ??= 'CrosspostBridge/0.1';
     const body = options.body === undefined ? undefined : Buffer.from(options.body);
     if (body) headers['content-length'] = String(body.length);
+    const mutating = isMutation(method);
     let current = input;
     for (let redirects = 0; ; redirects++) {
       const { url, addresses } = await validatePublicUrl(current, this.resolver);
-      if (url.protocol !== 'https:' && (secretHeader(headers) || mutation(method))) throw new HttpError('Authenticated and mutating requests require HTTPS');
+      if (url.protocol !== 'https:' && (secretHeader(headers) || mutating)) throw new HttpError('Authenticated and mutating requests require HTTPS');
       const address = addresses[0]!;
       const response = await new Promise<HttpResponse>((resolve, reject) => {
-        let settled = false;
-        const fail = (message: string): void => {
-          if (!settled) { settled = true; reject(new HttpError(message, undefined, undefined, mutation(method))); }
+        let settled = false, connected = false;
+        const fail = (message: string, transient = true): void => {
+          if (!settled) { settled = true; reject(new HttpError(message, undefined, undefined, connected && mutating, transient)); }
         };
-        const requester = url.protocol === 'https:' ? https : http;
-        const request = requester.request(url, {
+        const req = (url.protocol === 'https:' ? https : http).request(url, {
           method, headers, agent: false,
-          lookup: (_hostname, lookupOptions, callback) => {
-            if (lookupOptions.all) callback(null, [address]);
-            else callback(null, address.address, address.family);
-          },
-        }, incoming => {
-          const contentLength = Number(incoming.headers['content-length']);
-          if (contentLength > maxBytes) { incoming.destroy(); request.destroy(); fail('External response exceeds byte limit'); return; }
+          lookup: (_h, opts, cb) => opts.all ? cb(null, [address]) : cb(null, address.address, address.family),
+        }, res => {
+          if (Number(res.headers['content-length']) > maxBytes) { res.destroy(); req.destroy(); fail('External response exceeds byte limit', false); return; }
           let length = 0;
           const chunks: Buffer[] = [];
-          incoming.on('data', (chunk: Buffer) => {
-            length += chunk.length;
-            if (length > maxBytes) { incoming.destroy(); request.destroy(); fail('External response exceeds byte limit'); }
+          res.on('data', (chunk: Buffer) => {
+            if ((length += chunk.length) > maxBytes) { res.destroy(); req.destroy(); fail('External response exceeds byte limit', false); }
             else chunks.push(chunk);
           });
-          incoming.on('error', () => fail('External response interrupted'));
-          incoming.on('end', () => {
+          res.on('error', () => fail('External response interrupted'));
+          res.on('end', () => {
             if (settled) return;
             settled = true;
-            const resultHeaders: Record<string, string> = {};
-            for (const [key, value] of Object.entries(incoming.headers)) {
-              if (value !== undefined) resultHeaders[key] = Array.isArray(value) ? value.join('\n') : String(value);
-            }
-            resolve({ status: incoming.statusCode || 0, headers: resultHeaders, body: Buffer.concat(chunks) });
+            const outHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) outHeaders[k] = Array.isArray(v) ? v.join('\n') : String(v);
+            resolve({ status: res.statusCode || 0, headers: outHeaders, body: Buffer.concat(chunks) });
           });
         });
-        const timer = setTimeout(() => { request.destroy(); fail('External request timed out'); }, timeoutMs);
+        req.once('socket', s => s.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => { connected = true; }));
+        const timer = setTimeout(() => { req.destroy(); fail('External request timed out'); }, timeoutMs);
         timer.unref();
-        request.on('close', () => clearTimeout(timer));
-        request.on('error', () => fail('External request failed'));
-        request.end(body);
+        req.on('close', () => clearTimeout(timer));
+        req.on('error', () => fail('External request failed'));
+        req.end(body);
       });
       if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.location) {
-        // The caller wants to inspect the redirect target itself (e.g. expand a t.co short link)
-        // rather than fetch the destination body. Hand back the 3xx with its Location untouched.
         if (options.followRedirects === false) return response;
-        if (mutation(method)) throw new HttpError('Redirect of a mutating request requires review', response.status, undefined, true);
+        if (mutating) throw new HttpError('Redirect of a mutating request requires review', response.status, undefined, true);
         if (redirects >= maxRedirects) throw new HttpError('Too many external redirects');
         const next = new URL(response.headers.location, url);
         if (url.protocol === 'https:' && next.protocol !== 'https:') throw new HttpError('HTTPS downgrade blocked');
@@ -127,13 +117,13 @@ export class SafeHttp implements Transport {
         current = next.href;
         continue;
       }
-      try {
-        const encoding = response.headers['content-encoding'];
-        if (encoding === 'gzip') response.body = await unzip(response.body, { maxOutputLength: maxBytes });
-        else if (encoding === 'deflate') response.body = await unflate(response.body, { maxOutputLength: maxBytes });
-        else if (encoding === 'br') response.body = await unbrotli(response.body, { maxOutputLength: maxBytes });
-        else if (encoding && encoding !== 'identity') throw new Error('Unknown encoding');
-      } catch { throw new HttpError('External response decompression failed or exceeded limit', undefined, undefined, mutation(method)); }
+      const encoding = response.headers['content-encoding'];
+      if (encoding && encoding !== 'identity') {
+        const decode = decoders[encoding];
+        if (!decode) throw new HttpError('External response decompression failed or exceeded limit', undefined, undefined, mutating);
+        try { response.body = await decode(response.body, { maxOutputLength: maxBytes }); }
+        catch { throw new HttpError('External response decompression failed or exceeded limit', undefined, undefined, mutating); }
+      }
       return response;
     }
   }

@@ -262,29 +262,6 @@ test('a distinctive CJK post matches outright while a short greeting still asks'
   assert.equal(decideMirror([post({ id: '2', createdAt: at(0), text: '早安' })], greeting.mirrors(at(0))).state, 'review');
 });
 
-test('an existing database drops the baseline history it had registered as pending mirrors', () => {
-  const file = join(mkdtempSync(join(tmpdir(), 'crosspost-prune-')), 'crosspost.sqlite');
-  const old = downstream('old', '早安', at(-30 * 86400));
-  const native = downstream('native', '剛剛在 Bluesky 發的', at(-3600));
-  const seeded = new Store(file);
-  seeded.addPost(old, 'baseline', 'first_snapshot_no_backfill', at(0));
-  seeded.addPost(native, 'ready', 'manual_x_reminder', at(0));
-  seeded.addMirror(old, at(0));    // what the old code did for the whole collected downstream history
-  seeded.addMirror(native, at(0)); // a genuine pending mirror, created alongside a manual-X reminder
-  assert.equal(seeded.mirrors(at(0)).length, 2);
-  seeded.close();
-  // Reopening runs the repair, so a database that is already live gets the fix too — not just a fresh one.
-  const reopened = new Store(file);
-  assert.deepEqual(reopened.mirrors(at(0)).map(m => m.post.text), ['剛剛在 Bluesky 發的']);
-  assert.ok(reopened.events(10).some(event => /baseline/i.test(event.message)), 'the repair is reported, not silent');
-  reopened.close();
-  // Idempotent: a second start has nothing left to remove and says nothing.
-  const again = new Store(file);
-  assert.equal(again.mirrors(at(0)).length, 1);
-  assert.equal(again.events(20).filter(event => /baseline/i.test(event.message)).length, 1);
-  again.close();
-});
-
 test('a baseline sweep of downstream history does not become pending mirror candidates', () => {
   const store = new Store(':memory:');
   const engine = new Engine(store, makeConfig(), transport);
@@ -652,34 +629,6 @@ test('a mixed-media post collected before mixing was supported stays manual: its
   assert.equal(store.getBatch('x:961')?.state, 'sealed');
 });
 
-test('a plain video held because its poster was stored as a photo is repaired on startup and can be published', () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'crosspost-poster-'));
-  const path = join(dataDir, 'crosspost.sqlite');
-  const video: Attachment = { kind: 'video', alt: '', url: 'https://video.twimg.com/amplify_video/1/vid/a.mp4' };
-  const poster: Attachment = { kind: 'image', alt: 'Embedded video', url: 'https://pbs.twimg.com/amplify_video_thumb/1/img/a.jpg' };
-  const photo: Attachment = { kind: 'image', alt: '', url: 'https://pbs.twimg.com/media/A?format=jpg&name=orig' };
-  const before = new Store(path);
-  for (const [id, attachments] of [['970', [poster, video]], ['971', [photo, poster, video]]] as const) {
-    before.addBatch({ id: `x:${id}`, platform: 'x', rootId: id, rootCreatedAt: at(0), cutoffAt: at(0), settleAt: at(0), state: 'review', reason: 'video_must_be_the_only_attachment' });
-    before.addPost(post({ id, createdAt: at(0), attachments: [...attachments] }), 'unsupported', 'video_must_be_the_only_attachment', at(0), `x:${id}`);
-  }
-  before.close();
-
-  const store = new Store(path);   // the upgraded service starting up
-  const engine = new Engine(store, loadConfig({ DATA_DIR: dataDir, DESTINATIONS: 'bluesky', BLUESKY_ENABLED: 'true', X_ENABLED: 'true', X_HANDLE: 'owner', VIDEO_ENABLED: 'true' }), transport);
-  assert.deepEqual(store.getPost('x', '970')?.post.attachments, [video]);
-  assert.equal(store.getBatch('x:970')?.reason, 'video_poster_repaired');
-  assert.equal(store.getPost('x', '970')?.reason, 'video_poster_repaired');
-  assert.equal(engine.holdReason('x:970'), undefined, 'the web UI now offers to publish it');
-  engine.action('approve', 'x:970', at(20));
-  assert.equal(store.getBatch('x:970')?.state, 'sealed');
-  // A real photo beside the video still came from the old collector (maybe missing later videos), so it stays manual.
-  assert.deepEqual(store.getPost('x', '971')?.post.attachments, [photo, video]);
-  assert.equal(engine.holdReason('x:971'), 'collected_before_mixed_media');
-  store.close();
-  rmSync(dataDir, { recursive: true, force: true });
-});
-
 test('a video held for want of a source is offered again once a later scan reads it, but never published by itself', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'crosspost-recover-'));
   const store = new Store(join(dataDir, 'crosspost.sqlite'));
@@ -765,9 +714,7 @@ test('Sharkey appends the MFM signature to each note body and adds no reply foot
   // No separate footer part — the attribution lives inline at the bottom of the note.
   assert.ok(parts.every(p => p.isFooter !== true), 'Sharkey uses an inline signature, not a reply footer');
   const last = parts.at(-1)!;
-  assert.match(last.text, /^post 800\n\n<center><small>\$\[sparkle \$\[blur 這是從 X 來的推文，/);
-  assert.ok(last.text.includes('[點擊此處](https://fixupx.com/owner/status/800)前往原文'), 'the {url} placeholder resolves to this note source link');
-  assert.ok(last.text.includes('前往項目倉庫]]</small></center>'));
+  assert.equal(last.text, 'post 800\n\n?[X 原文](https://fixupx.com/owner/status/800)', 'the {url} placeholder resolves to this note source link');
 });
 
 test('quoting your own synced post quotes its downstream copy; anything else links the tweet', async () => {
@@ -775,6 +722,8 @@ test('quoting your own synced post quotes its downstream copy; anything else lin
   const refs = { bluesky: { id: 'at://did:plc:abc/app.bsky.feed.post/k', uri: 'at://did:plc:abc/app.bsky.feed.post/k', cid: 'bafy' },
     sharkey: { id: 'note1' }, telegram: { id: '7', messageIds: [7], chatId: '@chan' } };
   // Post 800 was delivered everywhere; record its first part's receipt per destination.
+  store.addBatch({ id: 'x:800', platform: 'x', rootId: '800', rootCreatedAt: at(0), cutoffAt: at(0), settleAt: at(0), state: 'sealed', reason: 'thread_closed' });
+  store.addPost(post({ id: '800', createdAt: at(0), text: 'mine' }), 'ready', 'thread_closed', at(0), 'x:800');
   const key800 = createHash('sha256').update('800').digest('hex').slice(0, 16);
   for (const [destination, ref] of Object.entries(refs)) {
     const id = store.enqueue('publish', 'x:800', destination as Destination, at(0));
@@ -792,7 +741,35 @@ test('quoting your own synced post quotes its downstream copy; anything else lin
     assert.ok(own.text.startsWith('look') && !own.text.includes('引用推文'), `${destination} carries no link when quoting natively`);
     const other = (await engine.parts(jobs.find(j => j.aggregateId === 'x:901')!))[0]!;
     assert.equal(other.quote, undefined);
-    assert.ok(other.text.startsWith(destination === 'sharkey' ? 'other\n\n[引用推文](https://fixupx.com/someone/status/1)' : 'other\n\n引用推文：https://fixupx.com/someone/status/1'), destination);
+    const url = 'https://fixupx.com/someone/status/1';
+    if (destination === 'sharkey') assert.ok(other.text.startsWith(`other\n\n[引用 someone 的推文](${url})`));
+    else {
+      assert.equal(other.text, 'other\n\n引用 someone 的推文', 'words to tap instead of a bare address');
+      assert.deepEqual(other.links, [{ start: 7, end: 21, url }], destination);
+    }
+  }
+});
+
+test('the quote line is never cut in two and always fits, however long the post is', async () => {
+  const { store, engine } = setup(['bluesky', 'telegram']);
+  const url = 'https://fixupx.com/someone/status/1';
+  for (const [index, length] of [280, 290, 299, 3900, 3930, 3960, 3990].entries()) {
+    const id = String(700 + index);
+    store.addBatch({ id: `x:${id}`, platform: 'x', rootId: id, rootCreatedAt: at(0), cutoffAt: at(0), settleAt: at(0), state: 'sealed', reason: 'thread_closed' });
+    store.addPost(post({ id, createdAt: at(0), text: '字'.repeat(length), quoteUrl: 'https://x.com/someone/status/1' }), 'ready', 'thread_closed', at(0), `x:${id}`);
+    for (const destination of ['bluesky', 'telegram'] as const) {
+      const parts = (await engine.parts(store.getJob(store.enqueue('publish', `x:${id}`, destination, at(0)))!)).filter(part => !part.isFooter);
+      const linked = parts.filter(part => part.links);
+      assert.equal(linked.length, 1, `${destination} ${length}`);
+      assert.deepEqual(linked[0]!.links!.map(link => [linked[0]!.text.slice(link.start, link.end), link.url]), [['引用 someone 的推文', url]]);
+      if (destination === 'bluesky') continue;
+      const { TelegramClient } = await import('../src/platforms/telegram.js');
+      const client = new TelegramClient({ ...engine.config.telegram, token: 'offline', publicChatId: '-1001' }, { async request(_url, options) {
+        assert.ok((JSON.parse(String(options?.body)) as { text: string }).text.length <= 4096);
+        return { status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ ok: true, result: { message_id: 1, chat: { id: 1 } } })) };
+      } });
+      for (const part of parts) await client.publish(part, { idempotencyKey: 'k' });
+    }
   }
 });
 

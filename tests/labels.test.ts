@@ -14,6 +14,10 @@ test('event log lines read as zh-Hant, and a line nobody translated stays raw', 
     ['X batch held: possible_manual_mirror', 'X 批次暫停：疑似手動鏡像'],
     ['Owner action: skip', '你的操作：略過'],
     ['Housekeeping removed 96 old events, 0 finished bookkeeping entries and 4 unused media files', '定期清理：刪掉 96 筆舊事件、0 筆已完成的紀錄、4 個沒用到的媒體檔'],
+    ['bluesky: HTTP 503 (will retry)', 'Bluesky 這次沒發出去，會再重試：HTTP 503'],
+    ['telegram: could not remove a copy of a post you withdrew: HTTP 400', 'Telegram：你撤回的貼文刪不掉（Telegram 超過 48 小時只能手動刪）：HTTP 400'],
+    ['Owner withdrew x:1 from bluesky, telegram', '你撤回了一則貼文，正在從 Bluesky、Telegram 刪除'],
+    ['Telegram command polling recovered after 3 failures', '又讀得到 Telegram 指令了（之前連續失敗 3 次）'],
     ['Housekeeping failed: disk full', '定期清理失敗：disk full'],
   ];
   for (const [raw, readable] of cases) assert.equal(readableEvent(raw), readable, raw);

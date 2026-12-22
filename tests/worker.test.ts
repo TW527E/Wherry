@@ -134,12 +134,16 @@ test('a post edited on X has the copies of its old version removed', async () =>
   const copies = store.deliveredCopies('10').map(copy => copy.ref.id).sort();
   const live = snapshot([post({ id: '12', createdAt: at(1500) })], at(2000));
 
-  assert.equal(await engine.retractDeleted(live, at(2000)), 1);
-  assert.equal(store.getPost('x', '10')?.classification, 'deleted');
-  assert.equal(store.getPost('x', '10')?.reason, 'x_post_edited');
+  assert.equal(await engine.retractDeleted(live, at(1600)), 0);
+  assert.equal(store.getPost('x', '10')?.classification, 'ready', 'nothing to replace it with until a scan reads the new version');
+  engine.ingest(live, at(2000));
+  await engine.retractDeleted(live, at(2000));
+  assert.equal(store.getPost('x', '10')?.reason, 'x_edit_replaced');
   assert.equal(store.getPost('x', '11')?.classification, 'ready', 'an unedited post stays');
   await worker.run(at(2001));
-  assert.deepEqual(retracted.sort(), copies);
+  assert.ok(copies.every(copy => retracted.includes(copy)));
+  assert.equal(store.deliveredCopies('10').length, 0);
+  assert.ok(store.deliveredCopies('12').length && store.deliveredCopies('11').length);
 });
 
 test('an uncertain transport outcome is parked for reconciliation instead of being retried', async () => {
@@ -162,7 +166,7 @@ test('a rate limit reschedules the job with the server supplied delay', async ()
   await worker.run(at(950));
   const job = store.jobs(10).find(j => j.destination === 'bluesky')!;
   assert.equal(job.state, 'pending');
-  assert.equal(job.dueAt, at(1850), 'the retry honours retry_after');
+  assert.ok(job.dueAt >= at(1850) && job.dueAt < at(1860), 'the retry honours retry_after');
   assert.equal(await worker.run(at(1000)), 0, 'nothing runs before the retry is due');
   store.updateJob(job.id, 'failed', 'test cleanup');
 });

@@ -1,33 +1,31 @@
 import { readFile } from 'node:fs/promises';
 import type { AppConfig } from '../config.js';
 import { contentWarning, isSensitiveContent } from '../content-warning.js';
-import type { HttpOptions, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, Transport } from '../types.js';
-import { htmlEscape } from '../text.js';
-import { PlatformError, httpsBase, multipart, object, positiveInteger, requestJson, schemaError, webUrl } from './parse.js';
+import type { HttpOptions, PartSection, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, TextLink, Transport } from '../types.js';
+import { QUOTE_MEDIA_MISSING } from '../labels.js';
+import { htmlEscape, htmlWithLinks } from '../text.js';
+import { PlatformError, httpsBase, multipart, object, positiveInteger, requestJson, schemaError, uploadTimeout, webUrl } from './parse.js';
 
 export type ArgonConfig = AppConfig['argon'];
 interface UploadedMedia { id: number; url: string; item: PreparedMedia }
+type SentMedia = NonNullable<RemoteRef['media']>;
 
-/** A bare URL in the body becomes a link; trailing punctuation stays text, as `cleanXLinks` reads it. */
 const URL_PATTERN = /https?:\/\/[^\s<>"'「」『』（）【】]+/gu;
 const TRAILING_PUNCTUATION = /[.,!?;:，。！？；：)\]}]+$/u;
+const onX = (url: string): string => url.replace('https://fixupx.com/', 'https://x.com/');
+const details = (summary: string, body: string): string =>
+  `<!-- wp:details -->\n<details class="wp-block-details"><summary>${htmlEscape(summary)}</summary>${body}</details>\n<!-- /wp:details -->`;
 
-function inline(text: string): string {
-  let html = '', cursor = 0;
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const trailing = match[0].match(TRAILING_PUNCTUATION)?.[0] ?? '';
-    const url = match[0].slice(0, match[0].length - trailing.length);
-    html += htmlEscape(text.slice(cursor, match.index));
-    html += webUrl(url) ? `<a href="${htmlEscape(url)}">${htmlEscape(url)}</a>` : htmlEscape(url);
-    cursor = match.index + url.length;
-  }
-  return (html + htmlEscape(text.slice(cursor))).replaceAll('\n', '<br>');
+function urlLinks(text: string): TextLink[] {
+  return Array.from(text.matchAll(URL_PATTERN), m => {
+    const url = m[0].replace(TRAILING_PUNCTUATION, '');
+    return { start: m.index, end: m.index + url.length, url };
+  }).filter(link => webUrl(link.url));
 }
 
-/** Blank lines separate paragraphs, single line breaks stay breaks, as the post read on X. */
-function paragraphs(text: string): string[] {
-  return text.split(/\n[^\S\n]*\n\s*/u).map(block => block.trim()).filter(Boolean)
-    .map(block => `<!-- wp:paragraph -->\n<p>${inline(block)}</p>\n<!-- /wp:paragraph -->`);
+function paragraphs(text: string, links: TextLink[] = []): string[] {
+  return htmlWithLinks(text, [...links, ...urlLinks(text)]).split(/\n[^\S\n]*\n\s*/u).map(b => b.trim()).filter(Boolean)
+    .map(b => `<!-- wp:paragraph -->\n<p>${b.replaceAll('\n', '<br>')}</p>\n<!-- /wp:paragraph -->`);
 }
 
 function mediaBlock({ id, url, item }: UploadedMedia): string {
@@ -35,23 +33,16 @@ function mediaBlock({ id, url, item }: UploadedMedia): string {
   if (item.mimeType !== 'video/mp4') {
     return `<!-- wp:image {"id":${id},"sizeSlug":"full","linkDestination":"none"} -->\n<figure class="wp-block-image size-full"><img src="${src}" alt="${htmlEscape(item.alt)}" class="wp-image-${id}"/></figure>\n<!-- /wp:image -->`;
   }
-  // An X GIF loops silently like the original rather than waiting behind a play button.
   return item.animated
     ? `<!-- wp:video {"id":${id},"autoplay":true,"controls":false,"loop":true,"muted":true,"playsInline":true} -->\n<figure class="wp-block-video"><video autoplay loop muted src="${src}" playsinline></video></figure>\n<!-- /wp:video -->`
     : `<!-- wp:video {"id":${id}} -->\n<figure class="wp-block-video"><video controls src="${src}"></video></figure>\n<!-- /wp:video -->`;
 }
 
-/** WordPress `date_gmt` is a bare UTC time; a future one would schedule the 說說 instead of publishing it. */
 function gmtDate(value: string | undefined, now: Date): string | undefined {
   const time = value === undefined ? NaN : Date.parse(value);
   return Number.isFinite(time) && time <= now.getTime() ? new Date(time).toISOString().slice(0, 19) : undefined;
 }
 
-/**
- * Publishes to the `shuoshuo` (說說) post type of the Argon WordPress theme through the core REST API,
- * signed in with an Application Password. Argon registers the post type without `show_in_rest`, so the
- * site must expose it first (see docs/configuration.md); until then every call answers 404.
- */
 export class ArgonClient implements Publisher {
   readonly destination = 'argon' as const;
   private readonly api: string;
@@ -61,65 +52,96 @@ export class ArgonClient implements Publisher {
     this.authorization = `Basic ${Buffer.from(`${config.username}:${config.appPassword}`, 'utf8').toString('base64')}`;
   }
 
-  /** A 404 on a route this client calls means the site never exposed 說說 to the REST API. */
   private async call(url: string, options: HttpOptions, operation: string, mutation: boolean): Promise<unknown> {
-    try { return await requestJson(this.transport, url, options, operation, mutation); } catch (error) {
-      if (error instanceof PlatformError && error.status === 404 && /rest_no_route|No route was found/i.test(error.message)) {
+    try { return await requestJson(this.transport, url, options, operation, mutation); }
+    catch (error) {
+      if (error instanceof PlatformError && error.status === 404 && (error.code === 'rest_no_route' || /No route was found/i.test(error.message))) {
         throw new PlatformError(`${operation}: the site has no such REST route; enable show_in_rest for the shuoshuo post type (see docs/configuration.md)`, { status: 404, code: 'rest_no_route' });
       }
       throw error;
     }
   }
 
+  private jsonHeaders() { return { authorization: this.authorization, 'content-type': 'application/json', accept: 'application/json' }; }
+
   private async upload(item: PreparedMedia, index: number): Promise<UploadedMedia> {
     const ext = item.mimeType === 'video/mp4' ? 'mp4' : item.mimeType === 'image/png' ? 'png' : 'jpg';
     const bytes = item.mimeType === 'video/mp4' ? await readFile(item.path) : item.bytes;
     const form = multipart({ alt_text: item.alt }, [{ field: 'file', filename: `wherry-${item.sha256.slice(0, 16)}-${index}.${ext}`, mimeType: item.mimeType, bytes }]);
-    // Like a Telegram album, give the server time to take the bytes in (0.5 MB/s) beyond a flat 30 s. An
-    // upload is not the 說說 itself: repeating one costs at most a spare library file, never a duplicate
-    // post, so a lost answer here is an ordinary failure to retry, not an uncertain delivery to reconcile.
-    const result = object(await this.call(`${this.api}/media`, { method: 'POST', body: form.body, maxBytes: 2_000_000,
+    const result = object(await this.call(`${this.api}/media`, {
+      method: 'POST', body: form.body, maxBytes: 2_000_000,
       headers: { authorization: this.authorization, 'content-type': form.contentType, accept: 'application/json' },
-      timeoutMs: 30_000 + Math.ceil(form.body.length / 500) }, 'Argon media upload', false));
+      timeoutMs: uploadTimeout(form.body.length),
+    }, 'Argon media upload', false));
     const url = webUrl(result?.source_url);
     if (!result || !positiveInteger(result.id) || !url) throw schemaError('Argon media upload');
     return { id: result.id, url, item };
   }
 
-  async publish(part: PublishPart, _context: PublishContext): Promise<RemoteRef> {
-    const sections = part.sections ?? [{ text: part.text, media: part.media }];
+  private async content(part: PublishPart, sent: SentMedia = []): Promise<{ body: string; media: SentMedia }> {
+    const media: SentMedia = [];
+    const place = async (item: PreparedMedia): Promise<string> => {
+      const known = [...media, ...sent].find(e => e.sha256 === item.sha256 && e.id && e.url);
+      const uploaded = known ? { id: Number(known.id), url: known.url!, item } : await this.upload(item, media.length);
+      media.push({ sha256: item.sha256, id: String(uploaded.id), url: uploaded.url });
+      return mediaBlock(uploaded);
+    };
     const blocks: string[] = [];
-    let index = 0;
-    for (const section of sections) {
-      blocks.push(...paragraphs(section.text));
-      for (const item of section.media) blocks.push(mediaBlock(await this.upload(item, index++)));
+    const sections: PartSection[] = part.sections ?? [{ text: part.text, links: part.links, media: part.media }];
+    for (const { text, links, media: items, quote } of sections) {
+      blocks.push(...paragraphs(text, links));
+      for (const item of items) blocks.push(await place(item));
+      if (!quote) continue;
+      const inside = paragraphs(quote.text);
+      let { label } = quote.link;
+      for (const item of quote.media) {
+        // Someone else's picture must not stop the owner's own post.
+        try { inside.push(await place(item)); } catch { if (!label.endsWith(QUOTE_MEDIA_MISSING)) label += QUOTE_MEDIA_MISSING; }
+      }
+      inside.push(...paragraphs(label, [{ start: 0, end: label.length, url: onX(quote.link.url) }]));
+      blocks.push(details(quote.summary, inside.join('\n\n')));
     }
     if (!blocks.length) throw new PlatformError('An Argon 說說 needs text or media', { code: 'EmptyContent' });
     let body = blocks.join('\n\n');
-    // WordPress has no content warning, so a sensitive 說說 folds everything, media included, behind one.
-    if (isSensitiveContent(part)) {
-      body = `<!-- wp:details -->\n<details class="wp-block-details"><summary>${htmlEscape(`CW: ${contentWarning(part)}`)}</summary>${body}</details>\n<!-- /wp:details -->`;
-    }
-    const sourceUrl = part.sourceUrl?.replace('https://fixupx.com/', 'https://x.com/');
+    if (isSensitiveContent(part)) body = details(`CW: ${contentWarning(part)}`, body);
+    const sourceUrl = part.sourceUrl && onX(part.sourceUrl);
     if (sourceUrl && this.config.signature) body += `\n\n${this.config.signature.replaceAll('{url}', htmlEscape(sourceUrl))}`;
+    return { body, media };
+  }
+
+  async publish(part: PublishPart, _context: PublishContext): Promise<RemoteRef> {
+    const { body, media } = await this.content(part);
     const date = gmtDate(part.backdate, this.now());
     const result = object(await this.call(`${this.api}/shuoshuo`, {
-      method: 'POST', headers: { authorization: this.authorization, 'content-type': 'application/json', accept: 'application/json' },
+      method: 'POST', headers: this.jsonHeaders(),
       body: JSON.stringify({ status: 'publish', title: '', content: body, ...(date ? { date_gmt: date } : {}) }),
     }, 'Argon create 說說', true));
     const url = webUrl(result?.link);
     if (!result || !positiveInteger(result.id) || !url || result.type !== 'shuoshuo') throw schemaError('Argon create 說說', true);
-    return { id: String(result.id), url };
+    return { id: String(result.id), url, ...(media.length ? { media } : {}) };
   }
 
-  /** Moves the 說說 to the WordPress trash, where it can still be restored; its media stay in the library. */
+  async edit(ref: RemoteRef, part: PublishPart): Promise<RemoteRef> {
+    if (!/^[1-9]\d*$/.test(ref.id)) throw new PlatformError('Not an Argon 說說 reference', { code: 'InvalidReference' });
+    const { body, media } = await this.content(part, ref.media);
+    try {
+      const result = object(await this.call(`${this.api}/shuoshuo/${ref.id}`, {
+        method: 'POST', headers: this.jsonHeaders(), body: JSON.stringify({ content: body }),
+      }, 'Argon edit 說說', false));
+      if (result?.id !== Number(ref.id)) throw schemaError('Argon edit 說說');
+    } catch (error) {
+      if (!(error instanceof PlatformError && error.code === 'rest_post_invalid_id')) throw error;
+    }
+    const { media: _before, ...rest } = ref;
+    return { ...rest, ...(media.length ? { media } : {}) };
+  }
+
   async retract(ref: RemoteRef): Promise<void> {
     if (!/^[1-9]\d*$/.test(ref.id)) throw new PlatformError('Not an Argon 說說 reference', { code: 'InvalidReference' });
     try {
       await this.call(`${this.api}/shuoshuo/${ref.id}`, { method: 'DELETE', headers: { authorization: this.authorization, accept: 'application/json' } }, 'Argon trash 說說', true);
     } catch (error) {
-      // 404 rest_post_invalid_id: deleted by hand already. 410 rest_already_trashed: in the trash already.
-      if (!(error instanceof PlatformError && (error.status === 410 || (error.status === 404 && error.code !== 'rest_no_route')))) throw error;
+      if (!(error instanceof PlatformError && (error.status === 410 || error.code === 'rest_post_invalid_id'))) throw error;
     }
   }
 }

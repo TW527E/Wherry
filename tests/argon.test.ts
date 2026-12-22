@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { loadConfig } from '../src/config.js';
@@ -83,7 +83,7 @@ test('the publisher uploads media, then creates a published 說說 in block mark
     key: 'k:0', sourcePostId: '700', text: 'joined', media: [image('a "red" square')], sourceUrl: 'https://fixupx.com/owner/status/700', backdate: '2026-09-19T00:00:00.000Z',
     sections: [{ text: 'line one\nline two <b>\n\nsee https://example.com/a?b=1&c=2.', media: [] }, { text: 'second', media: [image('a "red" square')] }],
   }, { idempotencyKey: 'job:k:0' });
-  assert.deepEqual(ref, { id: '123', url: 'https://blog.example.com/shuoshuo/123/' });
+  assert.deepEqual(ref, { id: '123', url: 'https://blog.example.com/shuoshuo/123/', media: [{ sha256: 'ab'.repeat(32), id: '42', url: 'https://blog.example.com/wp-content/uploads/2026/09/a.jpg' }] });
   assert.deepEqual(calls.map(call => [call.options.method, call.url]), [
     ['POST', 'https://blog.example.com/wp-json/wp/v2/media'],
     ['POST', 'https://blog.example.com/wp-json/wp/v2/shuoshuo'],
@@ -102,7 +102,7 @@ test('the publisher uploads media, then creates a published 說說 in block mark
   assert.ok(payload.content.indexOf('<p>second</p>') < payload.content.indexOf('<img'), 'media follow their own section');
   assert.match(payload.content, /<!-- wp:image \{"id":\d+,"sizeSlug":"full","linkDestination":"none"\} -->/);
   assert.ok(payload.content.includes('alt="a &quot;red&quot; square"'));
-  assert.ok(payload.content.endsWith('<a href="https://x.com/owner/status/700" target="_blank" rel="noopener">原文連結</a></p><!-- /wp:paragraph -->'), 'the signature links the X original');
+  assert.ok(payload.content.endsWith('<a href="https://x.com/owner/status/700" target="_blank" rel="noopener">X 原文</a></p><!-- /wp:paragraph -->'), 'the signature links the X original');
   assert.ok(!payload.content.includes('<details'));
 });
 
@@ -135,4 +135,52 @@ test('deleting on X moves the 說說 to the trash, and one already gone counts a
   await assert.rejects(client.retract({ id: '5' }), /HTTP 403/);
   assert.ok(calls.every(call => call.options.method === 'DELETE' && call.url === 'https://blog.example.com/wp-json/wp/v2/shuoshuo/5'), 'no force=true: the trash keeps it restorable');
   await assert.rejects(client.retract({ id: '../5' }), /Not an Argon/);
+});
+
+test('a quoted post goes into a closed drawer on Argon only, and never holds up the post quoting it', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'crosspost-'));
+  mkdirSync(join(dataDir, 'media'));
+  const photo = join(dataDir, 'media', 'photo.jpg');
+  writeFileSync(photo, await sharp({ create: { width: 4, height: 4, channels: 3, background: '#c33' } }).jpeg().toBuffer());
+  const store = new Store(':memory:');
+  t.after(() => { store.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const engine = new Engine(store, loadConfig({ DATA_DIR: dataDir, DESTINATIONS: 'argon,telegram', ...argonEnv, X_ENABLED: 'true', X_HANDLE: 'owner' }), offline);
+  const partOf = async (id: string, extra: Partial<SourcePost>, destination: 'argon' | 'telegram' = 'argon'): Promise<PublishPart> => {
+    store.addBatch({ id: `x:${id}`, platform: 'x', rootId: id, rootCreatedAt: at(0), cutoffAt: at(0), settleAt: at(0), state: 'sealed', reason: 'thread_closed' });
+    store.addPost(post({ id, createdAt: at(0), text: 'look', ...extra }), 'ready', 'root', at(0), `x:${id}`);
+    return (await engine.parts(store.getJob(store.enqueue('publish', `x:${id}`, destination, at(0)))!))[0]!;
+  };
+  const quoteUrl = 'https://x.com/someone/status/1';
+  const quoted = { author: 'someone', text: '<script>\n@friend', sensitive: true,
+    attachments: [{ kind: 'image' as const, alt: 'red', path: photo }, { kind: 'image' as const, alt: '', url: 'https://pbs.twimg.com/media/gone.jpg' }, { kind: 'video' as const, alt: '', url: 'https://video.twimg.com/a.mp4' }] };
+
+  const part = await partOf('800', { quoteUrl, quoted });
+  assert.equal(part.text, 'look', 'no quote line besides the drawer');
+  assert.equal(part.media.length, 0, 'the quoted media are not the owner\'s');
+  const { transport, calls } = wordpress(created);
+  const client = new ArgonClient(engine.config.argon, transport, () => new Date(at(900)));
+  const ref = await client.publish(part, { idempotencyKey: 'k' });
+  const contentOf = (call: Call): string => (JSON.parse(text(call.options.body)) as { content: string }).content;
+  const content = contentOf(calls.at(-1)!);
+  assert.match(content, /^<!-- wp:paragraph -->\n<p>look<\/p>\n<!-- \/wp:paragraph -->\n\n<!-- wp:details -->\n<details class="wp-block-details"><summary>引用 someone 的推文（CW: 來源標記為敏感內容）<\/summary>/);
+  assert.match(content, /<p>&lt;script&gt;<br>@friend<\/p>[\s\S]*<img [\s\S]*<a href="https:\/\/x\.com\/someone\/status\/1">X 原文（有圖片或影片沒收錄）<\/a><\/p>\n<!-- \/wp:paragraph --><\/details>/);
+  await client.edit(ref, part);
+  assert.equal(calls.filter(call => call.url.endsWith('/media')).length, 1, 'an edit points at the uploaded picture again');
+  assert.equal(contentOf(calls.at(-1)!), content);
+
+  assert.equal((await partOf('801', { quoteUrl, quoted }, 'telegram')).text, 'look\n\n引用 someone 的推文');
+  for (const [id, nothing] of [['802', undefined], ['803', { author: 'someone', text: '', attachments: quoted.attachments.slice(1) }]] as const) {
+    const plain = await partOf(id, { quoteUrl, ...(nothing ? { quoted: { ...nothing, attachments: [...nothing.attachments] } } : {}) });
+    assert.equal(plain.sections![0]!.quote, undefined);
+    assert.equal(plain.text, 'look\n\n引用 someone 的推文', 'nothing to show: the link stays');
+  }
+
+  // The owner's own post: its stored words, and the 說說 it became.
+  const own = 'https://x.com/owner/status/800';
+  const job = store.enqueue('publish', 'x:800', 'argon', at(0));
+  store.beginStep(job, part.key, { sourcePostId: '800' }, at(0)); store.finishStep(job, part.key, ref);
+  const drawer = (await partOf('804', { quoteUrl: own })).sections![0]!.quote!;
+  assert.deepEqual([drawer.summary, drawer.text, drawer.link], ['引用 owner 的推文', 'look', { label: '原說說', url: ref.url }]);
+  store.updatePost('x:800', 'deleted', 'deleted_on_x');
+  assert.equal((await partOf('805', { quoteUrl: own, quoted: { author: 'owner', text: 'look', attachments: [] } })).sections![0]!.quote, undefined, 'words deleted on X are not published again');
 });

@@ -53,7 +53,7 @@ Web 頁面可輸入 token；目前 UI 會把它保存在該瀏覽器來源的 `l
 | `CHROMIUM_PATH` | 空字串 | 瀏覽器執行檔路徑；只要非空就優先於任何 `X_BROWSER` 選擇，`X_BROWSER=path` 時必填。不是 profile 路徑。 | 從實際安裝位置取得，例如 Linux 的 `/usr/bin/chromium`。桌面 bundle 要指定內部執行檔，不是 `.app` 目錄。 |
 | `X_PROFILE_DIR` | `DATA_DIR/x-profile` | 持久化登入 profile 目錄。空字串也採此預設；不應與日常瀏覽器或其他執行中的實例共用。 | 使用專用位置，由 `login`／`import-session` 建立；限制目錄存取權。 |
 | `X_HEADLESS` | `true` | 來源讀取是否無頭。`login` 固定用可見視窗，匯入／匯出固定用無頭瀏覽器，不受本值改變。 | 有桌面且要觀察讀取時可暫設 false；無桌面的 VPS 保持 true。 |
-| `X_MAX_PAGES` | `4` | 單次讀取的捲動／解析輪數上限，整數 **1–10**。不是每天篇數或串文長度上限。 | 積壓超過掃描範圍時可適度提高；不保證讀到所有內容，更不應用於大量抓取。 |
+| `X_MAX_PAGES` | `4` | 單次讀取的捲動／解析輪數，整數 **1–10**。讀到上次的檢查點就停；還沒讀到時最多放寬到 5 倍（不超過 30 輪）。不是每天篇數或串文長度上限。 | 積壓超過掃描範圍時可適度提高；不保證讀到所有內容，更不應用於大量抓取。 |
 | `X_SESSION_FILE` | `DATA_DIR/x-session.json` | `export-session` 寫入與 `import-session` 讀取的檔案路徑；空字串採預設。檔案接受上限固定 **262144 bytes（256 KiB）**。 | 由 `export-session` 產生，不是任意瀏覽器 cookie 匯出檔；自訂位置要先建立私密父目錄。 |
 | `X_SANDBOX` | **Linux 且 UID=0：`false`；其他環境：`true`** | Chromium sandbox 開關。不設定時依平台與使用者判斷；若強制設定，仍按一般布林規則解析。設 false 會降低瀏覽器隔離。 | 正式部署使用非 root 專用帳戶並保留 sandbox。只有了解環境限制時才明確覆寫，勿以空值或 `auto` 表示自動。 |
 
@@ -96,7 +96,7 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `SHARKEY_TOKEN` | 空字串 | 實例 API 存取權杖。發文需 `write:notes`，上傳圖需 `write:drive`；若兩個帳戶識別欄位都沒填，帳戶探索還需 `read:account`。 | 由自己的實例「設定 → API／存取權杖」建立；不同版本標籤可能不同，詳見下方步驟。 |
 | `SHARKEY_USER_ID` | 空字串 | 選填的本機 user ID；有值時優先用 `users/show` 查詢。ID 是平台識別碼，不一定是數字。 | 從實例官方 API 的 `users/show` 回應 `id` 取得，不是貼文 ID。與 username 同填時必須一致。 |
 | `SHARKEY_USERNAME` | 空字串 | 本機帳號名，不含 `@` 或 `@實例網域`；未填 user ID 時用它查詢。不是顯示名稱，也不是遠端聯邦帳號。 | 從自己的實例個人頁取得；建議填它，避免僅為帳戶探索額外授予 `read:account`。 |
-| `SHARKEY_SIGNATURE` | 內建 Wherry MFM 署名 | 附在 X 同步貼文內文底部，`{url}` 換成該則原文連結；空字串停用。 | 自訂 MFM／Markdown，或留空不署名。 |
+| `SHARKEY_SIGNATURE` | `?[X 原文]({url})` | 附在 X 同步貼文內文底部，`{url}` 換成該則原文連結，開頭的 `?` 讓 Sharkey 不顯示預覽卡片；空字串停用。 | 自訂 MFM／Markdown，或留空不署名。 |
 | `SHARKEY_DRIVE_FOLDER` | `Wherry` | 在 Drive 根目錄依名稱尋找／建立資料夾，並快取其 ID；空字串直接上傳至根目錄。 | 啟用資料夾時另需 `read:drive` 與 `write:drive`。 |
 | `SHARKEY_UPLOAD_NAME` | `Wherry_{timestamp}-{index}.{ext}` | 上傳檔名樣板；替換後只允許英數字、`_`、`.`、`-`。 | 可使用 `{timestamp}`、`{index}`、`{ext}`，同一預留位置可重複。 |
 
@@ -111,7 +111,6 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `TELEGRAM_BOT_TOKEN` | 空字串 | Bot API 憑證；持有者可控制 bot，也可能接觸 bot 收到的檔案。 | 透過 [官方 BotFather](https://t.me/BotFather) 建立／管理 bot，不向第三方索取。 |
 | `TELEGRAM_OWNER_ID` | 空字串 | 唯一允許下指令、點按提醒與上傳 session 的本人數字 user ID。 | 從自己與 bot 私聊的 `message.from.id` 取得；不能填 bot ID 或 `@username`。 |
 | `TELEGRAM_PRIVATE_CHAT_ID` | `TELEGRAM_OWNER_ID`；兩者皆空則空 | 手動 X 提醒、命令回覆與 session 管理的私人 chat。只接受 owner 在指定私人 chat 的操作。 | 從 `message.chat.id` 核對，並確認 `message.chat.type` 為 `private`。先向 bot 送出 `/start`。 |
-| `TELEGRAM_OPS_CHAT_ID` | 空字串 | 保留給明確指定 ops audience 的呼叫；目前自動錯誤告警一律送到 private chat。 | 日常通知不需設定；不要把此欄位當成錯誤轉發目的地開關。 |
 | `TELEGRAM_PUBLIC_CHAT_ID` | 空字串 | 對外同步的目的地；還需 `live`、Telegram enabled/token，且 `DESTINATIONS` **包含 `telegram`**。 | 從自己要發文的頻道取得數字 ID，並給 bot 最小必要發文權。僅填此值不會啟用對外同步。 |
 | `TELEGRAM_POLL_COMMANDS` | `false` | `live` 下設 true 才登記 `/` 指令選單，以 25 秒長輪詢接收指令、按鈕、回覆與 session 檔案；回應後稍候 0.5 秒再輪詢。preview 不啟動輪詢。 | 要透過 bot 管理時才開；false 仍可在 live 發送提醒與告警，但提醒按鈕／回覆不會被處理。 |
 
@@ -130,7 +129,7 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `ARGON_URL` | 空字串 | WordPress 網站的 HTTPS 根網址，不含 `/wp-json`、查詢字串或帳密。程式呼叫 `{ARGON_URL}/wp-json/wp/v2/…`，所以網站要開啟固定網址（permalink 不是「樸素」）。 | 填瀏覽器開網站首頁時的網址，例如 `https://blog.example.com`；裝在子目錄就帶上子目錄。 |
 | `ARGON_USERNAME` | 空字串 | 發文帳號的使用者名稱。 | 建議開一個只有「作者」角色的專用帳號：能發布自己的文章、上傳媒體、刪除自己的文章，不能改網站設定。 |
 | `ARGON_APP_PASSWORD` | 空字串 | 該帳號的應用程式密碼（WordPress 5.6+），以 HTTP Basic 驗證送出；外洩時可單獨撤銷，不影響登入密碼。 | 以該帳號登入後台 →「使用者 → 個人資料 → 應用程式密碼」，命名為 Wherry 後新增，複製顯示一次的密碼（空格可保留）。 |
-| `ARGON_SIGNATURE` | 「原文連結」段落 | 附在每則說說底部的 HTML；`{url}` 換成該推文的 `x.com` 連結（已跳脫）。空字串＝不加。 | 想要不同文字或樣式時再改；內容原樣寫入文章 HTML，不要放不信任的內容。 |
+| `ARGON_SIGNATURE` | 「X 原文」段落 | 附在每則說說底部的 HTML；`{url}` 換成該推文的 `x.com` 連結（已跳脫）。空字串＝不加。 | 想要不同文字或樣式時再改；內容原樣寫入文章 HTML，不要放不信任的內容。 |
 
 ### 讓說說開放 REST API
 
@@ -155,7 +154,12 @@ Argon 註冊 `shuoshuo` 時沒有設定 `show_in_rest`，所以 WordPress REST A
 - **一串推文＝一則說說**：自串文合併成一則，每則推文一段，圖片與影片接在各自的文字後面，照原順序。沒有長度限制，不會分段。
 - **時間**：說說的發布時間設為 X 上 root 推文的時間，說說頁顯示的日期與 X 一致。
 - **媒體**：圖片與影片（含 GIF，以靜音循環影片呈現）上傳到媒體庫並保留替代文字；大小受網站的 PHP 上傳上限（`upload_max_filesize`、`post_max_size`）限制，超過會失敗並寫入事件。
-- **提及與引用**：@提及一律換成 X 個人頁連結（說說沒有帳號體系，所以沒有映射）。引用自己已同步的推文時連到那則說說，否則連到 X 原推文。
+- **提及**：@提及一律換成 X 個人頁連結（說說沒有帳號體系，所以沒有映射）。
+- **引用推文**：做成收合的抽屜「引用 某某 的推文」，點開是被引用那則的全文、圖片與影片，最後附「X 原文」連結（引用自己已發成說說的推文時是「原說說」）。
+  - 內容是收集到你這則推文時存下來的，對方之後修改或刪除都不影響。
+  - 圖片與影片會上傳到你的媒體庫。影片要開 `VIDEO_ENABLED` 且不超過 140 秒；下載不到的會略過並在連結旁註明，不會卡住你自己的貼文。
+  - 被引用的內容標了敏感時，抽屜標題會加上 CW。
+  - 對方是受保護帳號、內容讀不到，或你自己那則已在 X 刪除時，改附一行連結。
 - **投票**：說說沒有投票，改以文字列出選項並附 X 原投票連結（與 Bluesky 相同）。
 - **敏感內容**：整則說說包進可展開的「詳情」區塊，摘要顯示 CW。
 - **刪除**：X 原推文刪除時，對應的說說會移到 WordPress **垃圾桶**（可還原），上傳的媒體留在媒體庫。只刪除串文中的後續推文不會動到說說；刪掉 root 才會。
@@ -204,7 +208,7 @@ X 貼文 tag 的 `@帳號` 到了 Bluesky／Sharkey／Telegram 不一定存在�
 | `THREAD_WINDOW_SECONDS` | `600` | 從 X root **發布時間**起算的固定自串文窗口，整數 **30–3600**。後續回覆不會延長窗口。 | 依自己通常完成串文所需時間調整，不是允許無限追加舊推文。 |
 | `THREAD_SETTLE_SECONDS` | `180` | 窗口結束與 root 首次收集時間兩者中較晚者，再加的等待時間，整數 **30–1800**。 | 保留緩衝以等待可收集的後續內容。不是從最後一則回覆重新計時。 |
 | `SOURCE_FRESHNESS_SECONDS` | `300` | 封存批次時，所需來源最近一次成功掃描最多可早於**本輪收集開始**幾秒，整數 **30–3600**；X 掃描還必須不早於串文窗口結束。本輪掃成功的來源一律算新鮮，不受掃描耗時影響。 | 只影響本輪漏掃（失敗）的來源：超過此值就先不封存。批次超過預定封存時間 30 分鐘仍卡住時，會發一次 Telegram 錯誤通知，可用 `/approve <id>` 直接發布。 |
-| `MAX_ATTEMPTS` | `5` | **可確認安全重試**的暫時錯誤，自動嘗試上限（含首次），整數 **1–20**。不是所有失敗都會自動重试，也不是 unknown 的豁免。 | 保持保守值；會遵循 `retry_after` 與退避。手動重試前先確認錯誤已排除。 |
+| `MAX_ATTEMPTS` | `5` | **可確認安全重試**的暫時錯誤，自動嘗試上限（含首次），整數 **1–20**。包括送出前的網路失敗；你手動重試時重新計算。不是所有失敗都會自動重试，也不是 unknown 的豁免。 | 保持保守值；會遵循 `retry_after` 與退避。手動重試前先確認錯誤已排除。 |
 | `MAX_DOWNLOAD_BYTES` | `20000000` | 每個媒體輸入／下載大小上限，整數 **1000–100000000**；本機圖片檔也受此限制。不是每批總大小，也不是所有 API 的回應上限。 | 配合可用記憶體與合理圖片大小；提高它不會啟用影片，也不改變圖片輸出上限。 |
 
 正常新 root 的預設最早封存時間約為「root 發布後 600 + 180 秒」，仍須等到實際輪詢及來源新鮮度合格。若很晚才第一次讀到該 root，至少再等 180 秒。`once` 不會駐留等待窗口结束；需要之後再執行，或用 `serve` 常駐。
@@ -217,7 +221,7 @@ X 貼文 tag 的 `@帳號` 到了 Bluesky／Sharkey／Telegram 不一定存在�
 | 設定鍵 | 預設值 | 作用、格式與限制 | 如何取得／選擇 |
 |---|---|---|---|
 | `VIDEO_ENABLED` | `false` | 設 true 後，解析得到可下載來源的影片會轉成 MP4，再交給下游 publisher；同一則推文可以像 X 一樣混合圖片與影片（合計最多 20 個，超過平台上限的部分以回覆接在主文下方）。MP4 與完整媒體順序取自 X 頁面本身的資料，時間軸沒有時才另開該則貼文頁。GIF 在 X 上本身就是 MP4，照影片流程同步：Bluesky 以 GIF 呈現（`presentation: gif`）、Telegram 單獨一個時用 `sendAnimation`（相簿裡則當影片）、Sharkey 上傳 MP4。只有 HLS 沒有 MP4、超過 140 秒的影片仍保留。 | 只在已安裝 FFmpeg、確認帳戶限制後啟用；不保證所有平台帳戶都能接受。 |
-| `FFMPEG_PATH` | `ffmpeg` | 轉碼程式名（由 `PATH` 搜尋）或執行檔路徑；不是 shell 命令或額外參數欄位。 | 從系統套件管理器安裝 FFmpeg，確認包含 H.264／AAC 編碼器。 |
+| `FFMPEG_PATH` | `ffmpeg` | 轉碼程式名（由 `PATH` 搜尋）或執行檔路徑；不是 shell 命令或額外參數欄位。 | 從系統套件管理器安裝 FFmpeg，確認包含 H.264／AAC 編碼器；Docker 映像已內建。`doctor` 會檢查能否執行。 |
 | `FFPROBE_PATH` | `ffprobe` | 探測影片資訊的程式名或執行檔路徑。一般文字與靜態圖片同步不會呼叫。 | 通常隨 FFmpeg 套件提供；自行確認實際安裝路徑。 |
 
 影片管線已接入 Engine 與 Bluesky／Sharkey／Telegram。圖片與影片混合的推文照原順序發布：Telegram 合成一個相簿、Sharkey 放在同一則 note；Bluesky 一則貼文只能放圖片或一支影片，所以連續的圖片共用一則、每支影片各占一則，依序接成串文（各組依序放在內文分段的每一則上，內文只有一則時，其餘各組以只有媒體的回覆接在後面）。輸入必須是可下載的自含媒體檔，或位於 `DATA_DIR/media` 內的本機檔案，並受 `MAX_DOWNLOAD_BYTES` 限制；不接受播放清單另開網路或其他本機檔案。輸出保留比例、最長邊不超過 1280、30 fps、H.264／AAC、最長 140 秒。Bluesky 使用專用影片服務。
@@ -265,7 +269,7 @@ X 的影片來源取自已登入頁面收到的 GraphQL 回應：X 自己的播�
    |---|---|
    | 私人對話的 `result[].message.from.id` | `TELEGRAM_OWNER_ID`，是你的 user ID，不是 bot ID。 |
    | 同一訊息的 `result[].message.chat.id` | `TELEGRAM_PRIVATE_CHAT_ID`；同時核對 `chat.type` 為 `private`。 |
-   | 頻道更新的 `result[].channel_post.chat.id` | 對應頻道的 `TELEGRAM_OPS_CHAT_ID` 或 `TELEGRAM_PUBLIC_CHAT_ID`；核對 `chat.title`／`chat.type` 後再填。 |
+   | 頻道更新的 `result[].channel_post.chat.id` | `TELEGRAM_PUBLIC_CHAT_ID`；核對 `chat.title`／`chat.type` 後再填。 |
    | Bot 被加入時的 `result[].my_chat_member.chat.id` | 另一種核對頻道 ID 的來源；不要只看名稱猜 ID。 |
 
 7. 空的 `result` 不表示 ID 是 0，可能是尚無新事件、已被另一輪詢者消耗，或 `allowed_updates` 不包含該事件。若 bot 已使用 webhook，`getUpdates` 不會並行運作；先確認既有服務用途，不要擅自移除其他服務的 webhook。最簡單的隔離方式是為本工具新建專用 bot。
@@ -308,7 +312,7 @@ npm run cli -- export-session
 <a id="docker"></a>
 ## Docker 部署
 
-[Dockerfile](../Dockerfile) 使用 Node 24、內建 Chromium，以非 root `bridge` 使用者執行；[Compose](../docker-compose.yml) 將主機 `./data` 掛載到容器 `/app/data`，主機端連接埠限制在 loopback。這與 systemd 的專用 `crosspost` 使用者是兩種不同部署方式，不要混用資料目錄。
+[Dockerfile](../Dockerfile) 使用 Node 24、內建 Chromium 與 FFmpeg，以非 root `bridge` 使用者執行；[Compose](../docker-compose.yml) 將主機 `./data` 掛載到容器 `/app/data`，主機端連接埠限制在 loopback。這與 systemd 的專用 `crosspost` 使用者是兩種不同部署方式，不要混用資料目錄。
 
 1. 在受保護的專案目錄建立 `.env`，保持 `APP_MODE=preview`。容器內的服務需讓埠映射可達，將**容器用設定**的 `HOST` 設為 `0.0.0.0`，並產生至少 32 字元的 `WEB_TOKEN`。主機端仍維持 Compose 的 `127.0.0.1:3000:3000`，不要改成公開埠。
 2. Compose 會覆寫 `DATA_DIR=/app/data`、`X_BROWSER=auto`、`CHROMIUM_PATH=/usr/bin/chromium`。`X_PROFILE_DIR` 與 `X_SESSION_FILE` 留空即可跟隨資料目錄；不要填主機的 macOS／Windows 路徑。
@@ -320,7 +324,7 @@ npm run cli -- export-session
    docker compose logs -f bridge
    ```
 
-5. 有疑問先停止 `bridge`。執行 `doctor`／`import-session` 等一次性命令時，使用相同 volume 與設定，且不要與常駐程式同時操作它。
+5. 有疑問先停止 `bridge`。執行 `import-session` 等一次性命令時，使用相同 volume 與設定；`doctor`、`status` 可在服務執行中使用（`docker compose exec bridge node dist/cli.js doctor`）。
 6. 不要同時讓主機版程式與容器處理同一資料庫、同一 X profile 或同一 bot。若 Chromium 報 sandbox／核心功能受限，先核對宿主環境與服務權限，不要直接關閉所有隔離保護。
 
 Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127.0.0.1:3000`。`WEB_TOKEN` 保護所有 API，但仍不能取代防火牆、SSH 或代理層認證。
@@ -377,10 +381,10 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
 | X 找不到瀏覽器／profile 被鎖 | 核對執行檔、CPU 架構、目錄所有者；停止使用相同 profile 的程式。`npm ci` 不會下載 Chromium。 |
 | Linux root 或服務環境無法啟動 sandbox | 改用專用非 root 使用者，檢查系統支援與部署文件。`X_SANDBOX` 的自動預設見設定表；不要先關閉 sandbox 當万能解法。 |
 | X 出現登入牆、challenge、零推文或解析失敗 | 在本機自行重新驗證，匯出新 session 後安全匯入；不要自動繞過驗證。也可能是 X 前端改版，保留檢查點並查看錯誤。 |
-| `Incomplete snapshot`／backlog 超出預算 | 結構性失敗不推進檢查點。X 若提供已解析的最舊時間，會推進至該時間並警告可能漏掉更早内容；可在上限內調整 `X_MAX_PAGES`。B/S 超出頁數仍保留檢查點。不要清空狀態來隱藏缺口。 |
+| `Incomplete snapshot`／backlog 超出預算 | 結構性失敗不推進檢查點。X 積壓超出預算時會推進到已讀到的最舊時間，並通知你哪段時間沒讀到；需要的貼文請自行補貼，經常發生時縮短 `POLL_SECONDS` 或提高 `X_MAX_PAGES`。B/S 超出頁數同樣推進到已讀到的最舊時間並留下警告。不要清空狀態來隱藏缺口。 |
 | X 批次停在 `open` | 檢查窗口、settle 時間與來源新鮮度。從未成功觀察的來源仍會阻止封存；下游連續失敗三次後可使用舊鏡像資料並記警告，X 本身的新鮮度不放寬。 |
 | 批次或工作停在 `review` | 先看原因；疑似鏡像或長文要人工決定，非公開／不完整或不支援媒體不能用 approve 強行放行。敏感標記本身不再保留；無其他問題時會帶警告同步。 |
-| 短貼文一直被判 `possible_manual_mirror` 要人工審核 | 只有仍在 72 小時窗內、且尚未配對的下游原生貼文才是鏡像候選；基準快照掃進來的下游歷史不算（舊資料庫啟動時會自動清掉並記一筆事件）。文字完全相同且正規化後 ≥20 **UTF-8 位元組**（約 7 個中文字或 20 個英文字母）就直接判定鏡像；更短的（如「早安」）才問你，避免把巧合當成鏡像而靜默吞掉新貼文。 |
+| 短貼文一直被判 `possible_manual_mirror` 要人工審核 | 只有仍在 72 小時窗內、且尚未配對的下游原生貼文才是鏡像候選；超過 72 小時的基準快照歷史不算。文字完全相同且正規化後 ≥20 **UTF-8 位元組**（約 7 個中文字或 20 個英文字母）就直接判定鏡像；更短的（如「早安」）才問你，避免把巧合當成鏡像而靜默吞掉新貼文。 |
 | 401／403／Sharkey `read:account` 不足 | 核對同帳戶的憑證與實例；Sharkey 優先填自己的 username 或 user ID，若採 `/api/i` 才另外需要 read scope。不要把 token 或完整回應貼到 issue。 |
 | Telegram 不回指令／按鈕沒反應 | 需 live、enabled、token、`TELEGRAM_POLL_COMMANDS=true`，且 owner/private chat 都正確；先 `/start`，檢查是否另有 poller／webhook。preview 不會回應。 |
 | Telegram 沒有告警 | 需 live 及可用 Telegram 設定；自動告警一律送 private chat。只轉送新 `error` 事件，並非所有訊息；pollCommands=false 仍可發告警。 |
@@ -393,7 +397,7 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
 | 想知道某則為什麼沒同步 | 看網頁介面的「最近讀到的貼文」，每則都列出分類與原因；`self_reply_outside_new_batch` 若伴隨 `never collected` 的 warn 事件，代表上一則沒被收集到（可提高 `X_MAX_PAGES` 或縮短 `POLL_SECONDS`）。 |
 | 外部 URL 被拒絕 | API／媒體通道會拒絕私有、loopback、保留／metadata 位址、不允許的埠與不安全重導向。先核對服務 URL，不要停用防護或嵌入帳密。 |
 | Web 寫入回 401 | 設 token 後須在 UI 填入相同值；未設 token 的 loopback 仍要求 JSON／同來源。不要為了方便把服務直接公開。 |
-| 已有服務時 CLI 回報資料目錄正在使用 | 這是避免兩個 worker／recovery 同時改寫狀態的保護。用現有 Web／Telegram 介面，或停止服務後再執行維護命令；不要刪鎖硬闖。 |
+| 已有服務時 CLI 回報資料目錄正在使用 | 這是避免兩個 worker／recovery 同時改寫狀態的保護。`status` 與 `doctor` 不受影響；其他操作用現有 Web／Telegram 介面，或停止服務後再執行。鎖由作業系統持有，程式結束（包括被強制終止）就會釋放，不需要手動刪除 `crosspost.sqlite.lock`。 |
 
 對 API 與圖片下載，程式提供公開位址驗證、DNS 位址固定、重新導向、大小與逾時限制。**不要把這描述成所有瀏覽器流量都經過同一個 HTTP 通道**；X 瀏覽器另有來源網域／讀取方法限制，仍應使用隔離的服務使用者及合理的系統網路防護。
 

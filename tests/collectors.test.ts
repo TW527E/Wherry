@@ -140,6 +140,22 @@ test('a photo-only post the page under-rendered gets every photo from X\'s data,
   assert.equal(await browserCollector(() => 'offline').collector['resolveAllMedia']('1'), undefined);
 });
 
+test('a quoted tweet is kept as X shows it, unless only the signed-in owner may read it', async () => {
+  const quoting = (legacy: object, extra: object = {}, user: object = { core: { name: 'S', screen_name: 'someone' } }) => graphTweet('1', [], {
+    quoted_status_result: { result: { __typename: 'TweetWithVisibilityResults', tweet: { rest_id: '50', core: { user_results: { result: user } }, legacy: { id_str: '50', ...legacy }, ...extra } } } });
+  const read = async (tweet: object) => { const { collector, timeline } = browserCollector(() => undefined); timeline(timelineOf(tweet)); return (await collector['pageTweet']('1'))?.quoted; };
+  const media = [{ type: 'photo', url: 'https://t.co/pic', media_url_https: 'https://pbs.twimg.com/media/a.jpg' }];
+  const short = { full_text: 'a &lt;b&gt; &amp;lt; https://t.co/one https://t.co/pic', possibly_sensitive: true, extended_entities: { media },
+    entities: { urls: [{ url: 'https://t.co/one', expanded_url: 'https://a.example/?x=1&y=2' }] } };
+  assert.deepEqual(await read(quoting(short)), { id: '50', author: 'someone', text: 'a <b> &lt; https://a.example/?x=1&y=2', sensitive: true, mediaDetails: media });
+  const long = { note_tweet: { note_tweet_results: { result: { text: 'whole https://t.co/two', entity_set: { urls: [{ url: 'https://t.co/two', expanded_url: 'https://b.example/' }] } } } } };
+  assert.equal((await read(quoting(short, long, { legacy: { screen_name: 'older' } })))?.text, 'whole https://b.example/');
+  assert.equal(await read(quoting(short, {}, { core: { screen_name: 'locked' }, privacy: { protected: true } })), null);
+  assert.equal(await read(quoting(short, {}, { legacy: { screen_name: 'locked', protected: true } })), null);
+  assert.equal(await read(quoting(short, { exclusivity_info: {} })), null);
+  assert.equal(await read(graphTweet('1', [], { quoted_status_result: { result: { __typename: 'TweetTombstone' } } })), undefined);
+});
+
 test('a quote card resolves to the quoted post, and an unreadable one is reported instead of vanishing silently', async () => {
   const { collector, timeline } = browserCollector(() => undefined);
   const legacy = (id: string, extra: object) => ({ legacy: { id_str: id, full_text: 'look', ...extra } });
@@ -294,16 +310,90 @@ test('native collectors only warn about incomplete posts newer than the last sca
 });
 
 test('an X long post reads its full text once from its own status page, and fails loudly when it cannot', async () => {
-  const visits: string[] = []; let closed = 0; let html = '<span>full long text</span>';
-  const focal = { filter: () => focal, first: () => focal, async waitFor() {}, evaluate: async () => ({ html, truncated: false }) };
-  const tab = { async route() {}, async goto(url: string) { visits.push(url); }, locator: () => focal, async close() { closed++; } };
+  const visits: string[] = []; let closed = 0; let html = '<span>full long text</span>'; let cut = 0;
+  const focal = { filter: () => focal, first: () => focal, async waitFor() {}, evaluate: async () => ({ html, truncated: cut-- > 0 }) };
+  const tab = { async route() {}, async goto(url: string) { visits.push(url); }, async waitForTimeout() {}, locator: () => focal, async close() { closed++; } };
   const article = { page: () => ({ context: () => ({ newPage: async () => tab }) }) };
   const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E' }).x);
-  const read = (id: string): Promise<string> => collector['fullTextHtml'](article as never, id);
+  const read = async (id: string): Promise<string> => (await collector['fullText'](article as never, id)).html;
   assert.equal(await read('42'), '<span>full long text</span>');
   assert.equal(await read('42'), '<span>full long text</span>');
   assert.deepEqual(visits, ['https://x.com/TW527E/status/42'], 'cached after the first read');
+  cut = 3;
+  assert.equal((await collector['fullText'](article as never, '41')).truncated, false, 'waits for "Show more" to open');
+  cut = 99;
+  assert.equal((await collector['fullText'](article as never, '40')).truncated, true);
+  cut = 0;
+  assert.equal((await collector['fullText'](article as never, '40')).truncated, false, 'a text still cut short is read again');
   html = '';
   await assert.rejects(read('43'), /full text could not be read/);
-  assert.equal(closed, 2, 'the extra tab is always closed');
+  assert.equal(closed, 5, 'the extra tab is always closed');
+});
+
+/** A collector over a fake timeline, newest first; each scroll renders four more posts. */
+function timelineCollector(posts: Array<{ createdAt: string; repost?: boolean }>, options: { pages?: string; signal?: AbortController; stopAt?: number; body?: string; signedIn?: number } = {}) {
+  let rendered = 5, scrolls = 0;
+  const locator = (selector: string) => ({
+    innerText: async () => selector === 'body' ? options.body ?? '' : '',
+    count: async () => selector.startsWith('article') ? rendered : options.signedIn ?? 1,
+    all: async () => Array.from({ length: Math.min(rendered, posts.length) }, (_, i) => ({ locator: () => ({ first: () => ({ getAttribute: async () => `/TW527E/status/${1000 + i}` }) }) })),
+    first() { return this; },
+  });
+  const page = {
+    isClosed: () => false, url: () => 'https://x.com/TW527E', async reload() {}, async title() { return 'X'; }, locator, waitForTimeout: async () => undefined,
+    mouse: { async wheel() { rendered = Math.min(rendered + 4, posts.length); if (++scrolls === options.stopAt) options.signal!.abort(); } },
+  } as unknown as Page;
+  const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E', X_MAX_PAGES: options.pages ?? '2' }).x);
+  collector['page'] = page;
+  collector['hasReplyConnectorBelow'] = async () => false;
+  collector['parseArticle'] = async (_article: unknown, ctx: { own: string; authorId: string }) => ({ articleText: '',
+    parsed: { platform: 'x', id: ctx.own, authorId: ctx.authorId, text: '', replyToId: null, relationKnown: true, visibility: 'public', attachments: [], metadataComplete: true, repost: false, ...posts[Number(ctx.own) - 1000] } as never });
+  return { collector, scrolls: () => scrolls };
+}
+const hoursAgo = (hours: number): string => new Date(Date.now() - hours * 3600_000).toISOString();
+
+test('an X scan after a long gap scrolls past its usual budget until the gap is closed', async () => {
+  const posts = Array.from({ length: 40 }, (_, i) => ({ createdAt: hoursAgo(i) }));
+  const { collector } = timelineCollector(posts);
+  const snapshot = await collector.collect(hoursAgo(25.5));
+  assert.equal(snapshot.complete, true, snapshot.warnings.join('; '));
+  assert.ok(snapshot.posts.some(post => post.createdAt <= hoursAgo(25)));
+});
+
+test('a repost of an old post does not count as having read back that far', async () => {
+  const posts = Array.from({ length: 30 }, (_, i) => i === 1 ? { createdAt: hoursAgo(5000), repost: true } : { createdAt: hoursAgo(i) });
+  const { collector } = timelineCollector(posts);
+  const snapshot = await collector.collect(hoursAgo(20.5));
+  assert.equal(snapshot.complete, true);
+  assert.ok(snapshot.posts.filter(post => !post.repost).length >= 20, `only read ${snapshot.posts.length}`);
+});
+
+test('stopping mid-scan drops the scan instead of moving the checkpoint past unread posts', async () => {
+  const signal = new AbortController();
+  const { collector } = timelineCollector(Array.from({ length: 60 }, (_, i) => ({ createdAt: hoursAgo(i) })), { signal, stopAt: 1 });
+  await assert.rejects(collector.collect(hoursAgo(50), signal.signal), /aborted/);
+  // Also when the last scroll had just reached the checkpoint: a thread may still be half read.
+  const late = new AbortController();
+  await assert.rejects(timelineCollector(Array.from({ length: 12 }, (_, i) => ({ createdAt: hoursAgo(i) })), { signal: late, stopAt: 1 }).collector.collect(hoursAgo(3.5), late.signal), /aborted/);
+});
+
+test('a post that says "sign in" does not look like a logged-out session, but a login page does', async () => {
+  const posts = Array.from({ length: 10 }, (_, i) => ({ createdAt: hoursAgo(i) }));
+  const body = 'How to sign in without a password';
+  assert.equal((await timelineCollector(posts, { body }).collector.collect(hoursAgo(2.5))).complete, true);
+  await assert.rejects(timelineCollector(posts, { body, signedIn: 0 }).collector.collect(hoursAgo(2.5)), /not authenticated/);
+});
+
+test('an X status page that gave no answer is asked again later, not written off', async t => {
+  const media = { video: true, maxDownloadBytes: 20_000_000 };
+  const mp4 = 'https://video.twimg.com/amplify_video/1/vid/a.mp4';
+  let online = false;
+  const { collector, opened } = browserCollector(id => online ? detailOf(id, { result: graphTweet(id, [clip(mp4)]) }) : 'offline', media);
+  assert.equal(await collector['resolveMedia']('77'), undefined);
+  online = true;
+  assert.equal(await collector['resolveMedia']('77'), undefined);
+  assert.equal(opened.length, 1, 'not on every scan');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 11 * 60_000);
+  assert.equal((await collector['resolveMedia']('77'))?.[0]?.url, mp4);
 });

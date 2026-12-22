@@ -165,9 +165,9 @@ test('Telegram deletion notices contain working owner-only actions and message l
   await tap(1);
   assert.equal(calls.filter(call => call.method === 'editMessageText').length, edits, 'a stale button cannot change a settled job');
   assert.ok(!calls.some(call => call.method === 'deleteMessage'), 'confirmation records the owner action without deleting anything');
+  await worker.stop();
   for (const [id, button, state] of [['101', 1, 'cancelled'], ['102', 0, 'pending']] as const) {
     const failed = failure(store, id);
-    store.setSetting('paused', true);
     await handleCallback({ id: 'tap', data: deletionButtons(store.getJob(failed.job)!)[button]!.data, from: { id: 1 },
       message: { message_id: 51, chat: { id: 1, type: 'private' } } }, context);
     await worker.run();

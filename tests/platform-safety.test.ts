@@ -87,7 +87,7 @@ test('several images from one post go out as a single Telegram album with the ca
     },
   };
   const client = new TelegramClient(
-    { enabled: true, token: '123:abc', ownerId: '1', privateChatId: '1', opsChatId: '', publicChatId: '555', pollCommands: false },
+    { enabled: true, token: '123:abc', ownerId: '1', privateChatId: '1', publicChatId: '555', pollCommands: false },
     transport,
   );
   const image = (n: number): PreparedImage => ({ bytes: new Uint8Array([n]), mimeType: 'image/jpeg', alt: '', width: 4, height: 4, sha256: String(n) });
@@ -98,7 +98,7 @@ test('several images from one post go out as a single Telegram album with the ca
   assert.equal(captured.length, 1, 'three images are one album call, not three messages');
   assert.match(captured[0]!.url, /sendMediaGroup$/);
   assert.match(captured[0]!.body, /我的內文/, 'the tweet text is not lost');
-  assert.match(captured[0]!.body, /原文連結/, 'the source link rides on the album caption');
+  assert.match(captured[0]!.body, /X 原文/, 'the source link rides on the album caption');
   assert.match(captured[0]!.body, /attach:\/\/photo0/);
   assert.match(captured[0]!.body, /attach:\/\/photo2/);
   assert.match(captured[0]!.body, /has_spoiler/, 'a flagged post sends its album with a spoiler');

@@ -14,7 +14,7 @@ ENV NODE_ENV=production \
 # The X collector reads with a local browser; chromium is installed by default and
 # a host Chrome can be selected instead via X_BROWSER on non-container deployments.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium ca-certificates tini \
+ && apt-get install -y --no-install-recommends chromium ca-certificates ffmpeg tini \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 bridge
 WORKDIR /app
