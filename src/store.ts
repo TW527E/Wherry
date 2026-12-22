@@ -167,6 +167,10 @@ export class Store {
   updatePost(key: string, classification: Classification, reason: string): void {
     this.db.prepare('UPDATE posts SET classification=?,reason=? WHERE key=?').run(classification, reason, key);
   }
+  /** Replace a held post's stored content after a later scan read it better; its classification stays. */
+  refreshPost(key: string, post: SourcePost, reason: string): void {
+    this.db.prepare('UPDATE posts SET payload=?,reason=? WHERE key=?').run(JSON.stringify(post), reason, key);
+  }
   telegramPostsToRecheck(now: string): StoredPost[] {
     const t = Date.parse(now);
     // Each Telegram part gets a final check from hour 47, ahead of the normal five-post quota.

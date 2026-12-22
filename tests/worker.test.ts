@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { Engine, Worker } from '../src/engine.js';
-import type { Destination, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, Transport } from '../src/types.js';
+import type { Destination, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, Transport, XPostState } from '../src/types.js';
 
 const base = Date.parse('2026-09-19T00:00:00.000Z');
 const at = (offsetSeconds: number): string => new Date(base + offsetSeconds * 1000).toISOString();
@@ -26,10 +26,10 @@ const snapshot = (posts: SourcePost[], fetchedAt: string, platform: 'x' | 'blues
   ({ platform, accountId, posts: posts.map(p => ({ ...p, platform })), fetchedAt, complete: true, warnings: [] });
 
 /** A sealed three-part batch: root, a self reply, and the trailing X source link. */
-function sealedBatch(net: Transport = transport) {
+function sealedBatch(postState?: (id: string) => Promise<XPostState | undefined>) {
   const cfg = config();
   const store = new Store(':memory:');
-  const engine = new Engine(store, cfg, net);
+  const engine = new Engine(store, cfg, transport, postState);
   engine.ingest(snapshot([], at(-1000)), at(-1000));
   engine.ingest(snapshot([], at(0), 'bluesky', 'bluesky-account'), at(0));
   engine.ingest(snapshot([
@@ -97,12 +97,9 @@ test('a retry after a partial failure never repeats an already delivered part', 
 });
 
 test('a post deleted on X is removed downstream, but only while a live post still reads as existing', async () => {
-  const gone = new Set<string>(); let endpointUp = false;
-  const embed: Transport = { async request(url) {
-    const id = new URL(url).searchParams.get('id')!;
-    return endpointUp && !gone.has(id) ? { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ id_str: id })) } : { status: 404, headers: {}, body: new Uint8Array() };
-  } };
-  const { store, engine } = sealedBatch(embed);
+  const gone = new Set<string>(); let readable = false;
+  const postState = async (id: string): Promise<XPostState> => ({ state: readable && !gone.has(id) ? 'live' : 'gone' });
+  const { store, engine } = sealedBatch(postState);
   const retracted: string[] = [];
   const publisher = Object.assign(new RecordingPublisher('bluesky', () => undefined), { async retract(ref: RemoteRef) { retracted.push(ref.id); } });
   const worker = new Worker(engine, new Map<Destination, Publisher>([['bluesky', publisher]]));
@@ -110,10 +107,10 @@ test('a post deleted on X is removed downstream, but only while a live post stil
   const live = snapshot([post({ id: '11', createdAt: at(60), replyToId: '10', replyToAuthorId: 'owner' })], at(2000));
 
   gone.add('10');
-  assert.equal(await engine.retractDeleted(live, at(2000)), 0, 'an endpoint that cannot see a live post proves nothing');
+  assert.equal(await engine.retractDeleted(live, at(2000)), 0, 'a check that cannot see a live post proves nothing');
   assert.equal(store.getPost('x', '10')?.classification, 'ready');
 
-  endpointUp = true;
+  readable = true;
   const copies = store.deliveredCopies('10').map(copy => copy.ref.id).sort();
   assert.equal(copies.length, 2, 'the root part and the footer that links to it');
   assert.equal(await engine.retractDeleted(live, at(2000)), 1);
@@ -128,13 +125,8 @@ test('a post deleted on X is removed downstream, but only while a live post stil
 });
 
 test('a post edited on X has the copies of its old version removed', async () => {
-  // X keeps an edited tweet's old version readable and lists every version in edit_control.
-  const embed: Transport = { async request(url) {
-    const id = new URL(url).searchParams.get('id')!;
-    const body = id === '10' ? { id_str: '10', edit_control: { edit_tweet_ids: ['10', '12'] } } : { id_str: id };
-    return { status: 200, headers: {}, body: Buffer.from(JSON.stringify(body)) };
-  } };
-  const { store, engine } = sealedBatch(embed);
+  const postState = async (id: string): Promise<XPostState> => id === '10' ? { state: 'edited', latestId: '12' } : { state: 'live' };
+  const { store, engine } = sealedBatch(postState);
   const retracted: string[] = [];
   const publisher = Object.assign(new RecordingPublisher('bluesky', () => undefined), { async retract(ref: RemoteRef) { retracted.push(ref.id); } });
   const worker = new Worker(engine, new Map<Destination, Publisher>([['bluesky', publisher]]));

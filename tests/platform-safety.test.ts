@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isPublicAddress, SafeHttp, validatePublicUrl, HttpError } from '../src/security/http.js';
 import { cleanXLinks, fixupUrl, splitText, graphemes, normalizeText, similarity, htmlEscape, isVideoPoster } from '../src/text.js';
 import { blueskyRecordKey } from '../src/platforms/bluesky.js';
-import { fullSizeImageUrl, hasSensitiveWarning, parseTweetFacts, pickMedia, syndicationToken } from '../src/platforms/x.js';
+import { fullSizeImageUrl, hasSensitiveWarning, parseTweetFacts, pickMedia } from '../src/platforms/x.js';
 import { TelegramClient } from '../src/platforms/telegram.js';
 import { SharkeyClient } from '../src/platforms/sharkey.js';
 import type { HttpOptions, HttpResponse, PreparedImage, Transport } from '../src/types.js';
@@ -196,7 +196,7 @@ test('the X sensitive-media warning is recognised but ordinary post chrome is no
 });
 
 test('an X video resolves to the best MP4 the download budget can afford; a GIF to its one MP4', () => {
-  // Shape taken verbatim from a live syndication tweet-result payload: one HLS entry with no bitrate
+  // Shape taken verbatim from X's live data for a video tweet: one HLS entry with no bitrate
   // plus progressive MP4 renditions up to 4K. X serves no downloadable video in the page itself.
   const payload = (type: string): unknown => ({ mediaDetails: [{ type, original_info: { width: 3840, height: 2160 },
     video_info: { duration_millis: 20_000, variants: [
@@ -265,12 +265,6 @@ test('a not-yet-playing video or GIF poster is told apart from an attached photo
   for (const url of ['https://pbs.twimg.com/amplify_video_thumb/1/img/a.jpg', 'https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/a.jpg?name=small',
     'https://pbs.twimg.com/tweet_video_thumb/AbC.jpg']) assert.equal(isVideoPoster(url), true, url);
   for (const url of ['https://pbs.twimg.com/media/AbC?format=jpg&name=small', 'https://evil.example/amplify_video_thumb/1.jpg']) assert.equal(isVideoPoster(url), false, url);
-});
-
-test('the syndication token stays on the formula the endpoint accepts', () => {
-  // Anchored to a value the live endpoint answered 200 for; a drift here silently 404s every lookup.
-  assert.equal(syndicationToken('1567257003890831360'), '3srola8enwm');
-  assert.match(syndicationToken('20'), /^[0-9a-z]+$/);
 });
 
 test('the poll flag and sensitive label survive parsing into post facts', () => {

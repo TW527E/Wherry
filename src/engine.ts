@@ -11,9 +11,8 @@ import { formatXPoll, nativePollPayload, pollSnapshotSchema, xPollUrl } from './
 import { renderXMentions, sliceMentions, validTextMentions, type MentionText } from './mentions.js';
 import { describe } from './labels.js';
 import { resolveBlueskyMentions } from './platforms/bluesky.js';
-import { xPostState } from './platforms/x.js';
 import { telegramMessageLinks } from './platforms/telegram.js';
-import type { Attachment, Batch, Collector, Destination, InlineButton, Job, PreparedMedia, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, StoredPost, TextRange, Transport } from './types.js';
+import type { Attachment, Batch, Collector, Destination, InlineButton, Job, PreparedMedia, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, StoredPost, TextRange, Transport, XPostState } from './types.js';
 
 // Media locations cross a trust boundary here: the /api/schedule body is untrusted, and collector
 // output is re-validated on the way in. zod's `.url()` accepts ANY scheme, so `javascript:` and
@@ -49,7 +48,7 @@ export const snapshotSchema = z.object({
 const DEGRADE_SEAL_FRESHNESS_AFTER_FAILURES = 3;
 // A batch still unsealed this long after its settle time is stuck rather than catching up; say so once.
 const SEAL_STUCK_ALERT_MS = 30 * 60_000;
-// How long a failed between-scan Telegram deadline check waits before asking the embed endpoint again.
+// How long a failed between-scan Telegram deadline check waits before asking X again.
 const DEADLINE_RETRY_MS = 5 * 60_000;
 
 // A text-only mirror match is only conclusive when the text is distinctive. A short generic phrase that
@@ -98,6 +97,8 @@ export function holdIsApprovable(reason: string | undefined): boolean {
   return reason === 'long_x_post_requires_manual_review';
 }
 
+const NO_VIDEO_SOURCE = 'x_video_has_no_downloadable_source';
+
 export function unsupportedReason(post: SourcePost, videoEnabled = false): string | undefined {
   if (!post.metadataComplete) return 'incomplete_metadata';
   if (post.visibility !== 'public') return 'non_public_content';
@@ -112,14 +113,14 @@ export function unsupportedReason(post: SourcePost, videoEnabled = false): strin
   if (videos.length) {
     // Videos (an X GIF is one too, a looping MP4) may sit beside images or each other, as X allows (up to
     // twenty in all), but only when the operator opted in. An X video is an HLS stream behind a blob: URL,
-    // so the collector resolves a progressive MP4 through the public syndication endpoint; when that
+    // so the collector takes a progressive MP4 from X's own page data; when that
     // yields nothing the attachment arrives with neither url nor path and the post is held with a clear
     // reason instead of being force-published without it.
     if (!videoEnabled) return 'video_sync_disabled';
     // Reject an over-length source before spending the download budget on it. prepareVideo enforces the
     // same ceiling, but only once the bytes are already on disk.
     if (videos.some(video => video.durationSeconds !== undefined && video.durationSeconds > MAX_VIDEO_SECONDS)) return 'video_exceeds_duration_limit';
-    if (videos.some(video => !video.url && !video.path)) return 'x_video_has_no_downloadable_source';
+    if (videos.some(video => !video.url && !video.path)) return NO_VIDEO_SOURCE;
   }
   if (post.attachments.some(a => a.kind !== 'video' && (a.kind !== 'image' || a.animated))) return 'only_static_images_or_video';
   // Hold a long post only when BOTH hold: X itself counted it as beyond a normal post, and publishing
@@ -203,7 +204,11 @@ export function decideMirror(posts: SourcePost[], candidates: ReturnType<Store['
 }
 
 export class Engine {
-  constructor(readonly store: Store, readonly config: AppConfig, readonly transport: Transport) {}
+  constructor(
+    readonly store: Store, readonly config: AppConfig, readonly transport: Transport,
+    /** Whether an X post still exists (XCollector.postState). Without it no copy is ever removed for a deleted post. */
+    private readonly xPostState: (id: string) => Promise<XPostState | undefined> = async () => undefined,
+  ) {}
 
   ingest(value: unknown, now: string = new Date().toISOString()): { added: number; baseline: boolean } {
     const snapshot = snapshotSchema.parse(value) as SourceSnapshot;
@@ -230,7 +235,8 @@ export class Engine {
       let added = 0;
       const sorted = [...snapshot.posts].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
       for (const post of sorted) {
-        if (this.store.getPost(post.platform, post.id)) continue;
+        const stored = this.store.getPost(post.platform, post.id);
+        if (stored) { this.recoverVideo(stored, post); continue; }
         if (!baselineAt || post.createdAt <= baselineAt) {
           if (this.store.addPost(post, 'baseline', 'first_snapshot_no_backfill', now)) added++;
           // A baseline snapshot is history we deliberately never backfill, and it arrives with the
@@ -266,6 +272,25 @@ export class Engine {
       this.store.event('info', `${snapshot.platform}: ${added} new records from ${snapshot.posts.length} collected${baselineAt ? '' : ' (baseline only)'}; newest=${newest} baseline=${baselineAt ?? snapshot.fetchedAt}${snapshot.warnings.length ? ` — ${snapshot.warnings.join('; ')}` : ''}`);
       return { added, baseline: !baselineAt };
     });
+  }
+
+  /**
+   * A video post held because X gave no downloadable source is stored without one, and stored posts are
+   * otherwise never refreshed. When a later scan does read the source, take it and offer the post again.
+   * It is never published by itself: the owner was told to post it by hand and may already have.
+   */
+  private recoverVideo(stored: StoredPost, post: SourcePost): void {
+    if (stored.classification !== 'unsupported' || stored.reason !== NO_VIDEO_SOURCE || !stored.batchId) return;
+    if (this.store.getBatch(stored.batchId)?.state !== 'review') return;
+    const refreshed: SourcePost = { ...stored.post, attachments: post.attachments, quoteUrl: stored.post.quoteUrl ?? post.quoteUrl };
+    const hold = unsupportedReason(refreshed, this.config.media.video);
+    if (hold === NO_VIDEO_SOURCE || !post.metadataComplete) return;
+    this.store.refreshPost(stored.key, refreshed, hold ?? 'video_source_recovered');
+    const remaining = this.holdReason(stored.batchId);
+    this.store.updateBatch(stored.batchId, 'review', remaining ?? 'video_source_recovered');
+    // Its Telegram notice went out without a publish button, so say so again. `error` is the level the
+    // Telegram forwarder picks up.
+    if (!remaining) this.store.event('error', `The video of held X post ${post.id} can be downloaded now. If you have not posted it by hand, send /approve ${stored.batchId} to publish it`, stored.batchId);
   }
 
   private ingestNative(post: SourcePost, now: string): void {
@@ -471,10 +496,10 @@ export class Engine {
   }
 
   /**
-   * X has no deletion feed, so synced posts are re-read through the embed endpoint (see
+   * X has no deletion feed, so synced posts are re-read on their own status pages (see
    * xPostsToRecheck for how often). A post found gone is marked deleted and every downstream copy is
    * queued for removal. "Gone" is only trusted while a post this very scan saw live on the timeline
-   * still reads as existing, so a broken endpoint, a rate limit or a locked account deletes nothing.
+   * still reads as existing, so a changed page, a rate limit or a lost session deletes nothing.
    * An edit on X is a new tweet that syncs on its own; the old version it supersedes is removed the
    * same way, so the copies downstream end up showing only the edited text.
    */
@@ -486,10 +511,10 @@ export class Engine {
   }
 
   /**
-   * The hour-47 Telegram checks that fall between scans. Only the embed endpoint is asked — no browser,
-   * no timeline scroll — with the newest post the last scan saw live as the "endpoint works" proof. When
-   * that proof or a check fails, the next try waits DEADLINE_RETRY_MS, so a broken endpoint costs a few
-   * requests per deadline hour instead of a full X scan every minute.
+   * The hour-47 Telegram checks that fall between scans. Only those posts' own pages are opened —
+   * no timeline scroll — with the newest post the last scan saw live as the "reading works" proof. When
+   * that proof or a check fails, the next try waits DEADLINE_RETRY_MS, so a broken read costs a few
+   * page loads per deadline hour instead of a full X scan every minute.
    */
   async checkTelegramDeadlines(now: string = new Date().toISOString()): Promise<number> {
     if (this.store.setting<string>('telegram_deadline_retry_at', '') > now) return 0;
@@ -504,14 +529,14 @@ export class Engine {
 
   private async recheck(due: StoredPost[], oracleId: string | undefined, now: string): Promise<number> {
     if (!due.length) return 0;
-    const liveState = oracleId && await xPostState(this.transport, oracleId);
+    const liveState = oracleId && await this.xPostState(oracleId);
     if (!liveState || liveState.state === 'gone') {
-      this.store.event('warn', 'X deletion check skipped: the embed endpoint did not confirm a post that is live on the timeline');
+      this.store.event('warn', 'X deletion check skipped: X did not confirm a post that is live on the timeline');
       return 0;
     }
     let deleted = 0;
     for (const member of due) {
-      const result = await xPostState(this.transport, member.post.id);
+      const result = await this.xPostState(member.post.id);
       if (!result) continue;
       this.store.markChecked(member.key, now);
       if (result.state === 'live') continue;

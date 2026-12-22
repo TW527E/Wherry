@@ -9,12 +9,14 @@ import { Engine, Worker } from '../src/engine.js';
 import { Store } from '../src/store.js';
 import { TelegramClient, telegramMessageLinks } from '../src/platforms/telegram.js';
 import { deletionButtons, handleCallback, TelegramNotifications } from '../src/telegram-notifications.js';
-import type { Destination, RemoteRef, SourcePost, Transport } from '../src/types.js';
+import type { Destination, RemoteRef, SourcePost, Transport, XPostState } from '../src/types.js';
 
 const base = Date.parse('2026-10-24T00:00:00.000Z');
 const hour = 3600_000;
 const at = (hours: number) => new Date(base + hours * hour).toISOString();
 const ref: RemoteRef = { id: '123', chatId: '-1001234567890', messageIds: [123, 124] };
+
+const offline: Transport = { async request() { throw new Error('No network'); } };
 
 function receipt(store: Store, id = '100', destination: Destination = 'telegram', extra: Partial<RemoteRef> = {}) {
   const job = store.enqueue('publish', `x:${id}`, destination, at(0));
@@ -72,12 +74,8 @@ test('the deadline check still requires a live X control before removing copies 
   const store = new Store(':memory:');
   t.after(() => store.close());
   let healthy = false;
-  const transport: Transport = { async request(url) {
-    const id = new URL(url).searchParams.get('id');
-    return healthy && id === '999' ? { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ id_str: id })) }
-      : { status: 404, headers: {}, body: new Uint8Array() };
-  } };
-  const engine = new Engine(store, loadConfig({}), transport);
+  const postState = async (id: string): Promise<XPostState> => ({ state: healthy && id === '999' ? 'live' : 'gone' });
+  const engine = new Engine(store, loadConfig({}), offline, postState);
   const source: SourcePost = { platform: 'x', id: '100', authorId: 'owner', text: 'body', createdAt: at(0),
     replyToId: null, relationKnown: true, visibility: 'public', attachments: [], metadataComplete: true };
   store.addPost(source, 'ready', 'thread_closed', at(0));
@@ -178,7 +176,7 @@ test('Telegram deletion notices contain working owner-only actions and message l
   }
 });
 
-test('a Telegram deadline is checked every minute through the embed endpoint only, never by an extra browser scan', async t => {
+test('a Telegram deadline is checked every minute on the due posts only, never by an extra timeline scan', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const directory = mkdtempSync(join(tmpdir(), 'wherry-deadline-'));
   const runtime = createRuntime(loadConfig({ DATA_DIR: directory, APP_MODE: 'live', X_ENABLED: 'true', X_HANDLE: 'owner',
@@ -200,7 +198,7 @@ test('a Telegram deadline is checked every minute through the embed endpoint onl
   t.mock.timers.tick(60_000);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(checks.mock.callCount(), 1);
-  assert.equal(scans, 0, 'the deadline check never starts a browser scan');
+  assert.equal(scans, 0, 'the deadline check never starts a timeline scan');
 });
 
 test('a failed between-scan deadline check backs off instead of retrying every minute', async t => {
@@ -208,13 +206,11 @@ test('a failed between-scan deadline check backs off instead of retrying every m
   t.after(() => store.close());
   let requests = 0;
   let healthy = false;
-  const transport: Transport = { async request(url) {
+  const postState = async (id: string): Promise<XPostState | undefined> => {
     requests++;
-    const id = new URL(url).searchParams.get('id');
-    if (!healthy) return { status: 503, headers: {}, body: new Uint8Array() };
-    return id === '999' ? { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ id_str: id })) } : { status: 404, headers: {}, body: new Uint8Array() };
-  } };
-  const engine = new Engine(store, loadConfig({}), transport);
+    return healthy ? { state: id === '999' ? 'live' : 'gone' } : undefined;
+  };
+  const engine = new Engine(store, loadConfig({}), offline, postState);
   const source: SourcePost = { platform: 'x', id: '100', authorId: 'owner', text: 'body', createdAt: at(0),
     replyToId: null, relationKnown: true, visibility: 'public', attachments: [], metadataComplete: true };
   store.addPost(source, 'ready', 'thread_closed', at(0));

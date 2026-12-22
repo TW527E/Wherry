@@ -3,10 +3,11 @@ import { load } from 'cheerio';
 import type { AnyNode } from 'domhandler';
 import type { AppConfig } from '../config.js';
 import { mapMentionText, type MentionText } from '../mentions.js';
-import type { Attachment, Collector, HttpResponse, PollSnapshot, SourcePost, SourceSnapshot, TextMention, Transport } from '../types.js';
+import type { Attachment, Collector, PollSnapshot, SourcePost, SourceSnapshot, TextMention, Transport, XPostState } from '../types.js';
 import { parseXPoll, X_POLL_SELECTOR } from './x-poll.js';
 import { isVideoPoster } from '../text.js';
 import { object, positiveInteger } from './parse.js';
+import { isPageData, liveState, readPageTweets, reportsMissing, type PageTweet } from './x-page-data.js';
 import { resolveBrowserPlan, verifyBrowserPlan } from './browser.js';
 import { buildSessionFile, type SessionFile, type StorageState } from './session.js';
 
@@ -57,50 +58,8 @@ export function hasSensitiveWarning(chromeText: string): boolean {
 }
 const allowedHosts = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com', 'twimg.com', 'pbs.twimg.com', 'video.twimg.com']);
 
-// X's own player streams HLS from a `blob:` URL, so nothing in the rendered page is downloadable and a
-// video post used to be held forever as "no downloadable source". The public syndication endpoint that
-// powers embedded tweets returns progressive MP4 renditions of the same tweet, so a video post asks it
-// once for a direct source. Best effort by design: every failure path leaves the attachment with no
-// url, which is the exact state it replaces, so a broken lookup can never publish the wrong thing.
-// ponytail: undocumented embed endpoint, one request per video tweet. If X drops the MP4 renditions
-// this degrades to held-again, and the replacement would be an HLS fetch plus remux — far larger.
-const SYNDICATION_ENDPOINT = 'https://cdn.syndication.twimg.com/tweet-result';
-
-/** The token the embed endpoint expects: base36 of the tweet id scaled by pi, with 0s and the dot cut. */
-export function syndicationToken(id: string): string {
-  return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
-}
-
-function syndicationRequest(transport: Transport, tweetId: string): Promise<HttpResponse> {
-  const query = new URLSearchParams({ id: tweetId, token: syndicationToken(tweetId), lang: 'en' });
-  return transport.request(`${SYNDICATION_ENDPOINT}?${query}`, { method: 'GET', timeoutMs: 10_000, maxBytes: 512_000 });
-}
-
 /**
- * A tweet's state per the embed endpoint: 'gone' only on its "not found" (HTTP 404 or an empty object).
- * A tombstone is NOT gone — the endpoint also serves one for live age-restricted posts. An edit on X
- * makes a new tweet and leaves the old one readable, listing every version's id in
- * `edit_control.edit_tweet_ids`; a tweet with a newer version there is 'edited' (superseded).
- * Undefined when it cannot tell (network, rate limit, unexpected body).
- */
-export async function xPostState(transport: Transport, tweetId: string): Promise<{ state: 'live' | 'gone' } | { state: 'edited'; latestId: string } | undefined> {
-  try {
-    const response = await syndicationRequest(transport, tweetId);
-    if (response.status === 404) return { state: 'gone' };
-    if (response.status !== 200) return undefined;
-    const payload = object(JSON.parse(Buffer.from(response.body).toString('utf8')));
-    if (payload && !Object.keys(payload).length) return { state: 'gone' };
-    if (payload?.id_str !== tweetId) return undefined;
-    const versions = object(payload.edit_control)?.edit_tweet_ids;
-    // Tweet ids are time-ordered snowflakes, so the largest id is the newest version.
-    const latestId = Array.isArray(versions) ? versions.filter((id): id is string => typeof id === 'string' && /^\d+$/.test(id))
-      .reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a), tweetId) : tweetId;
-    return latestId === tweetId ? { state: 'live' } : { state: 'edited', latestId };
-  } catch { return undefined; }
-}
-
-/**
- * A video tweet's own attachments, in display order, from a syndication `tweet-result` payload, so a
+ * A video tweet's own attachments, in display order, from X's own data about it, so a
  * post that mixes photos and videos keeps every one of them in place. Pure, so the choice is tested
  * without a network. Returns undefined when the payload lists no video at all; anything it cannot read
  * comes back as an `unknown` attachment, which holds the post rather than dropping that item.
@@ -119,7 +78,7 @@ export function pickMedia(payload: unknown, maxDownloadBytes: number): Attachmen
 }
 
 /**
- * Every attachment the embed payload lists, photos included, whether or not there is a video. Used
+ * Every attachment X's data lists, photos included, whether or not there is a video. Used
  * when the page rendered fewer photos than the post links: a photo-only post needs this as much as a
  * video one, and needs it with video sync off too. Undefined when the payload lists no media.
  */
@@ -351,13 +310,15 @@ export class XCollector implements Collector {
   // Resolved t.co → real URL, kept for the collector's lifetime: the same short link appears across
   // many tweets (and re-appears every scan), so resolve each destination at most once.
   private readonly shortLinks = new Map<string, string | null>();
-  // Resolved media of a video tweet, per tweet id (null = looked up, nothing usable). Cached for the
-  // collector's lifetime so a tweet re-read on every scan costs at most one syndication request.
-  private readonly videoMedia = new Map<string, Attachment[] | null>();
-  // Every attachment of a post whose page did not render all its photos, per tweet id (null = none).
-  private readonly allMedia = new Map<string, Attachment[] | null>();
-  // The tweet a quote card shows, per quoting tweet id (null = looked up, unknown).
-  private readonly quotes = new Map<string, string | null>();
+  // Tweets described by the GraphQL data the page received during this scan, by id.
+  private tweets = new Map<string, PageTweet>();
+  // Response bodies still being read; a lookup waits for them, since the DOM can render first.
+  private readonly reading = new Set<Promise<void>>();
+  // Tweets the timeline data did not describe, read from their own status page (null = not there
+  // either). Kept for the collector's lifetime so a tweet re-read on every scan opens at most one page.
+  private readonly opened = new Map<string, PageTweet | null>();
+  // Things this scan could not read but that do not stop a post; reported with the snapshot.
+  private notes: string[] = [];
   // A long post's full body HTML, per tweet id, read once from its own status page.
   private readonly fullTexts = new Map<string, string>();
   constructor(
@@ -368,48 +329,85 @@ export class XCollector implements Collector {
     private readonly media?: { video: boolean; maxDownloadBytes: number },
   ) {}
 
-  /**
-   * Ask the syndication endpoint for this video tweet's media with downloadable video sources. Every
-   * failure — network, non-200, unparseable body, deleted or protected tweet — returns undefined, which
-   * leaves the video without a url and the post held exactly as it was before this existed.
-   */
-  private async resolveMedia(tweetId: string, signal?: AbortSignal): Promise<Attachment[] | undefined> {
-    if (!this.transport || !this.media?.video) return undefined;
-    const cached = this.videoMedia.get(tweetId);
-    if (cached !== undefined) return cached ?? undefined;
-    const payload = await this.syndication(tweetId);
-    // Held without a source, which is what the caller already handles.
-    const resolved = payload === undefined ? undefined : pickMedia(payload, this.media.maxDownloadBytes);
-    // A lookup cut short by shutdown is not a real "nothing here"; leave it uncached so the next run retries.
-    if (!signal?.aborted) this.videoMedia.set(tweetId, resolved ?? null);
-    return resolved;
+  /** Keep every tweet the page's own data describes, for the lookups below. */
+  private watch(page: Page): void {
+    page.on('response', response => {
+      if (!isPageData(response.url())) return;
+      const read: Promise<void> = response.json()
+        .then(payload => { readPageTweets(payload, this.tweets); })
+        .catch(() => undefined)   // not JSON, or the page navigated away first
+        .finally(() => { this.reading.delete(read); });
+      this.reading.add(read);
+    });
   }
 
   /**
-   * All of a post's media from the embed endpoint, photos included, regardless of the video setting:
-   * the way out for a post whose page rendered fewer photos than it links. A video in the answer is
-   * still held downstream when video sync is off.
+   * What X's own data says about a tweet on the page being read: the timeline data first, then the
+   * tweet's status page. Every failure is undefined, which leaves a video without a url and its post held.
+   */
+  private async pageTweet(tweetId: string, signal?: AbortSignal): Promise<PageTweet | undefined> {
+    await Promise.all(this.reading);
+    const known = this.tweets.get(tweetId) ?? this.opened.get(tweetId);
+    if (known !== undefined) return known ?? undefined;
+    if (signal?.aborted) return undefined;
+    const status = await this.readStatus(tweetId);
+    // A read cut short by shutdown is not a real "nothing here"; leave it open so the next run retries.
+    if (!signal?.aborted) this.opened.set(tweetId, status?.tweet ?? null);
+    return status?.tweet;
+  }
+
+  /**
+   * Open one post's status page in a separate tab, so the timeline keeps its place, and wait for X's
+   * data about it. `tweet` is absent when X answers that the post does not exist; the whole result is
+   * undefined when it gives no clear answer (network, rate limit, signed out, restricted post).
+   */
+  private async readStatus(tweetId: string): Promise<{ tweet?: PageTweet } | undefined> {
+    let page: Page | undefined;
+    try {
+      page = await (await this.browserPage()).context().newPage();
+      await guardRoutes(page);
+      const tab = page;
+      const answer = new Promise<{ tweet?: PageTweet }>(resolve => {
+        tab.on('response', response => {
+          if (!isPageData(response.url())) return;
+          response.json().then(payload => {
+            const tweet = readPageTweets(payload).get(tweetId);
+            if (tweet) resolve({ tweet });
+            else if (reportsMissing(payload, tweetId)) resolve({});
+          }).catch(() => undefined);
+        });
+      });
+      await page.goto(`https://x.com/${encodeURIComponent(this.config.handle)}/status/${tweetId}`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      return await Promise.race([answer, page.waitForTimeout(15_000).then(() => undefined)]);
+    } catch { return undefined; } finally { await page?.close().catch(() => undefined); }
+  }
+
+  /** Whether a post still exists on X, always asked afresh: an answer from an earlier scan proves nothing now. */
+  async postState(tweetId: string): Promise<XPostState | undefined> {
+    const status = await this.readStatus(tweetId);
+    if (!status) return undefined;
+    return status.tweet ? liveState(tweetId, status.tweet) : { state: 'gone' };
+  }
+
+  /** This video tweet's media with downloadable video sources, or undefined to leave the post held. */
+  private async resolveMedia(tweetId: string, signal?: AbortSignal): Promise<Attachment[] | undefined> {
+    if (!this.media?.video) return undefined;
+    return pickMedia(await this.pageTweet(tweetId, signal), this.media.maxDownloadBytes);
+  }
+
+  /**
+   * All of a post's media, photos included, regardless of the video setting: the way out for a post
+   * whose page rendered fewer photos than it links. A video in the answer is still held downstream when
+   * video sync is off.
    */
   private async resolveAllMedia(tweetId: string, signal?: AbortSignal): Promise<Attachment[] | undefined> {
-    if (!this.transport) return undefined;
-    const cached = this.allMedia.get(tweetId);
-    if (cached !== undefined) return cached ?? undefined;
-    const payload = await this.syndication(tweetId);
-    const resolved = payload === undefined ? undefined : embedAttachments(payload, this.media?.maxDownloadBytes ?? 0);
-    if (!signal?.aborted) this.allMedia.set(tweetId, resolved ?? null);
-    return resolved;
+    return embedAttachments(await this.pageTweet(tweetId, signal), this.media?.maxDownloadBytes ?? 0);
   }
 
-  /** The tweet this one quotes, as an x.com URL, or undefined when the embed endpoint cannot say. */
+  /** The tweet this one quotes, as an x.com URL. Failing to find it is reported: the post syncs without its link. */
   private async resolveQuote(tweetId: string, signal?: AbortSignal): Promise<string | undefined> {
-    if (!this.transport) return undefined;
-    const cached = this.quotes.get(tweetId);
-    if (cached !== undefined) return cached ?? undefined;
-    const quoted = (await this.syndication(tweetId) as { quoted_tweet?: { id_str?: unknown; user?: { screen_name?: unknown } } } | undefined)?.quoted_tweet;
-    const id = quoted?.id_str, handle = quoted?.user?.screen_name;
-    const url = typeof id === 'string' && /^\d+$/.test(id) && typeof handle === 'string' && /^[A-Za-z0-9_]{1,15}$/.test(handle)
-      ? `https://x.com/${handle}/status/${id}` : undefined;
-    if (!signal?.aborted) this.quotes.set(tweetId, url ?? null);
+    const url = (await this.pageTweet(tweetId, signal))?.quoteUrl;
+    if (!url && !signal?.aborted) this.notes.push(`X post ${tweetId} quotes a post whose link could not be read`);
     return url;
   }
 
@@ -432,14 +430,6 @@ export class XCollector implements Collector {
       this.fullTexts.set(id, html);
       return html;
     } finally { await page.close().catch(() => undefined); }
-  }
-
-  /** The embed endpoint's view of one tweet; every failure is undefined. */
-  private async syndication(tweetId: string): Promise<unknown> {
-    try {
-      const response = await syndicationRequest(this.transport!, tweetId);
-      return response.status === 200 ? JSON.parse(Buffer.from(response.body).toString('utf8')) : undefined;
-    } catch { return undefined; }
   }
 
   /**
@@ -619,9 +609,9 @@ export class XCollector implements Collector {
     // Request the original pixels (name=orig) rather than the blurry timeline thumbnail.
     const shown: Attachment[] = images.map(image => ({ kind: 'image' as const, url: fullSizeImageUrl(image.url), alt: image.alt }));
     // The page has no downloadable video and no reliable order between photos and videos, so a video
-    // tweet takes its whole media list from the embed endpoint. Without that, the page's photos plus a
+    // tweet takes its whole media list from X's own page data. Without that, the page's photos plus a
     // source-less video stay held exactly as before.
-    // The embed endpoint is also the way out when the page did not render every linked photo: if it
+    // That data is also the way out when the page did not render every linked photo: if it
     // lists them all, the post is complete and must not stay held as incomplete forever.
     const embedded = hasVideo ? await this.resolveMedia(own, signal) : domIncomplete ? await this.resolveAllMedia(own, signal) : undefined;
     const embedComplete = embedded !== undefined && embedded.filter(item => item.kind === 'image').length >= counts.linked;
@@ -630,7 +620,7 @@ export class XCollector implements Collector {
     // A quote links to a DIFFERENT tweet id. Compare the parsed status id, not the raw path:
     // a tweet's own sub-pages (/analytics, /likes, /retweets, /photo/1) share the same id and
     // must not be mistaken for a quoted tweet. Only a link whose status id differs is a quote.
-    // The logged-in quote card is not a link at all, so ask the embed endpoint which tweet it shows.
+    // The logged-in quote card is not a link at all, so ask X's page data which tweet it shows.
     const quote = links.find(value => { try { const qid = new URL(value).pathname.match(statusPath)?.[1]; return Boolean(qid) && qid !== own; } catch { return false; } })
       ?? (quoted ? await this.resolveQuote(own, signal) : undefined);
     // A card link that is not a quoted tweet and not already in the text is the tweet's only URL;
@@ -692,6 +682,7 @@ export class XCollector implements Collector {
     this.context = await chromium.launchPersistentContext(this.config.profileDir, launchOptions);
     this.page = this.context.pages()[0] || await this.context.newPage();
     await guardRoutes(this.page);
+    this.watch(this.page);
     return this.page;
   }
 
@@ -717,6 +708,7 @@ export class XCollector implements Collector {
     if (signal?.aborted) throw new Error('X collection aborted before start');
     const fetchedAt = new Date().toISOString();
     const page = await this.browserPage();
+    this.tweets = new Map(); this.notes = [];
     // Read the main profile timeline, NOT /with_replies. Verified against the live account: the
     // main timeline reliably renders the newest top-level tweets (today's posts appeared at once),
     // while /with_replies served a stale, days-old view that never surfaced recent posts — which
@@ -834,7 +826,7 @@ export class XCollector implements Collector {
         : 'X page rendered no tweet elements (assets blocked, empty timeline, or slow render); no checkpoint advanced');
     }
     const posts = facts.filter((f): f is SourcePost => Boolean(f.createdAt));
-    if (reachedWatermark) return { platform: 'x', accountId: this.config.handle, posts, fetchedAt, complete: true, warnings: [] };
+    if (reachedWatermark) return { platform: 'x', accountId: this.config.handle, posts, fetchedAt, complete: true, warnings: this.notes };
     // Budget exhausted before reaching the watermark. The posts parsed fine — we just did not
     // scroll back far enough. Report `oldest` as the watermark so the engine advances the
     // checkpoint to there (breaking the re-scroll loop) instead of pinning it and failing forever.
@@ -843,7 +835,7 @@ export class XCollector implements Collector {
     return {
       platform: 'x', accountId: this.config.handle, posts, fetchedAt, complete: false,
       watermark: oldest,
-      warnings: [oldest
+      warnings: [...this.notes, oldest
         ? `X backlog exceeded the scroll budget; advanced the checkpoint to ${oldest} and skipped anything older this round (raise X_MAX_PAGES or scan more often)`
         : 'X timeline exposed no dated, non-pinned post (render incomplete or layout changed)'],
     };

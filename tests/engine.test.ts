@@ -680,6 +680,38 @@ test('a plain video held because its poster was stored as a photo is repaired on
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+test('a video held for want of a source is offered again once a later scan reads it, but never published by itself', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'crosspost-recover-'));
+  const store = new Store(join(dataDir, 'crosspost.sqlite'));
+  const engine = new Engine(store, loadConfig({ DATA_DIR: dataDir, DESTINATIONS: 'bluesky', BLUESKY_ENABLED: 'true', X_ENABLED: 'true', X_HANDLE: 'owner', VIDEO_ENABLED: 'true' }), transport);
+  const scan = (posts: SourcePost[], time: string) => engine.ingest({ platform: 'x', accountId: 'owner', posts, fetchedAt: time, complete: true, warnings: [] }, time);
+  const url = 'https://video.twimg.com/amplify_video/1/vid/a.mp4';
+  const held = (id: string): SourcePost => post({ id, createdAt: at(10), attachments: [{ kind: 'video', alt: '' }] });
+  const readable = (id: string): SourcePost => ({ ...held(id), quoteUrl: 'https://x.com/other/status/5', attachments: [{ kind: 'video', alt: '', url, durationSeconds: 13 }] });
+  scan([], at(0));
+  scan([held('990'), held('991'), held('992')], at(20));
+  engine.action('skip', 'x:991', at(25));
+  scan([held('990'), held('991'), held('992')], at(30));
+  assert.equal(engine.holdReason('x:990'), 'x_video_has_no_downloadable_source', 'still unreadable: nothing changes');
+
+  scan([readable('990'), readable('991'), { ...readable('992'), attachments: [{ kind: 'video', alt: '', url, durationSeconds: 200 }] }], at(40));
+  assert.equal(store.getPost('x', '990')?.post.attachments[0]?.url, url);
+  assert.equal(store.getPost('x', '990')?.post.quoteUrl, 'https://x.com/other/status/5');
+  assert.deepEqual([store.getBatch('x:990')?.state, store.getBatch('x:990')?.reason], ['review', 'video_source_recovered']);
+  assert.equal(store.jobsForAggregate('x:990').filter(job => job.kind === 'publish').length, 0, 'the owner may have posted it by hand already');
+  assert.equal(store.getBatch('x:991')?.state, 'ignored', 'a skipped post stays skipped');
+  assert.equal(store.getPost('x', '991')?.post.attachments[0]?.url, undefined);
+  assert.equal(engine.holdReason('x:992'), 'video_exceeds_duration_limit', 'the reason that now applies replaces the old one');
+  scan([readable('990')], at(50));
+  const notices = store.events(50).filter(event => /can be downloaded now/.test(event.message));
+  assert.equal(notices.length, 1, 'the owner is told once');
+  assert.match(readableEvent(notices[0]!.message) ?? '', /\/approve x:990 /);
+  engine.action('approve', 'x:990', at(60));
+  assert.equal(store.getBatch('x:990')?.state, 'sealed');
+  store.close();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
 test('a held batch whose review notice already reached Telegram can still be approved or skipped', () => {
   const { store, engine } = setup(['bluesky']);
   for (const id of ['980', '981']) {

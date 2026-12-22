@@ -178,6 +178,9 @@ export interface Publisher {
   retract?(ref: RemoteRef): Promise<void>;
 }
 
+/** A post re-read on X: 'gone' only on X's explicit "does not exist", 'edited' when a newer version replaced it. */
+export type XPostState = { state: 'live' | 'gone' } | { state: 'edited'; latestId: string };
+
 export interface Collector {
   readonly platform: Exclude<SourcePlatform, 'local'>;
   /**
@@ -187,6 +190,8 @@ export interface Collector {
    * (first scan), the bounded page budget is the natural limit and the snapshot is a clean baseline.
    */
   collect(since?: string, signal?: AbortSignal): Promise<SourceSnapshot>;
+  /** Whether one post still exists at the source; undefined when that cannot be told. Only X needs it. */
+  postState?(id: string): Promise<XPostState | undefined>;
   close?(): Promise<void>;
 }
 

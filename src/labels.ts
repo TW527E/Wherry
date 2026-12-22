@@ -58,10 +58,11 @@ export const LABELS: Record<string, string> = {
   // No longer produced (mixed media now syncs); kept so posts held under it before still read in zh-Hant.
   video_must_be_the_only_attachment: '影片不能與其他附件混用',
   video_poster_repaired: '原本把影片封面誤判成圖片，已修正，可以發布',
+  video_source_recovered: '已讀到影片的下載網址，可以發布',
   video_sync_disabled: '影片同步未啟用',
   x_post_deleted: 'X 原文已刪除，其他平台的副本也會刪除',
   x_post_edited: 'X 原文已編輯，舊版的副本會刪除（新版另外同步）',
-  x_video_has_no_downloadable_source: '影片沒有可下載的來源',
+  x_video_has_no_downloadable_source: '沒能從 X 讀到影片的下載網址',
 };
 
 /** "中文說明（code）" for plain-text channels, keeping the code greppable in logs and docs. */
@@ -91,7 +92,8 @@ const EVENTS: Array<[RegExp, (...m: string[]) => string]> = [
   [/^X post (\d+) was deleted; removing its copies from (.+)$/, (id, list) => `X 原文 ${id} 已刪除，${list.startsWith('nowhere') ? '還沒同步出去，不會再發' : `正在刪除 ${list.split(', ').map(P).join('、')} 上的副本`}`],
   [/^(\w+): removed the copies of a post deleted on X$/, d => `${P(d)}：已刪除 X 原文已刪的副本`],
   [/^(\w+): could not remove a copy of a post deleted on X: ([\s\S]*)$/, (d, e) => `${P(d)}：X 原文已刪，但副本刪不掉（Telegram 超過 48 小時只能手動刪）：${e}`],
-  [/^X deletion check skipped/, () => '這次沒檢查 X 原文是否被刪：嵌入端點連一則確定存在的貼文都查不到'],
+  [/^The video of held X post (\d+) can be downloaded now\..* send \/approve (\S+) to publish it$/, (id, batch) => `先前擋下的 X 影片貼文 ${id} 現在讀得到影片了。如果你還沒手動貼過，傳送 /approve ${batch} 即可發布`],
+  [/^X deletion check skipped/, () => '這次沒檢查 X 原文是否被刪：連一則確定存在的貼文都無法從 X 確認'],
   [/^(\w+) collection failed: ([\s\S]*)$/, (p, e) => `讀取 ${P(p)} 失敗：${e}`],
   [/^Service started in (\w+) mode on \S+$/, m => `服務已啟動（${m === 'live' ? '正式模式' : '預覽模式'}）`],
   [/^Service cycle failed: ([\s\S]*)$/, e => `定期檢查失敗：${e}`],

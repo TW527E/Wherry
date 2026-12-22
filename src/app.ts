@@ -60,7 +60,8 @@ export function createRuntime(config = loadConfig()) {
   if (!live) {
     for (const destination of config.destinations) publishers.set(destination, new PreviewPublisher(destination, store));
   }
-  const engine = new Engine(store, config, transport);
+  const engine = new Engine(store, config, transport,
+    async id => collectors.find(collector => collector.platform === 'x')?.postState?.(id));
   const worker = new Worker(engine, publishers);
   let releaseLock: () => void;
   try { releaseLock = store.acquireRuntimeLock(); } catch (error) { store.close(); throw error; }
@@ -166,7 +167,7 @@ export function createRuntime(config = loadConfig()) {
     };
     every(config.pollSeconds * 1000, once);
     // Telegram copies can only be deleted for 48 hours, so hour-47 checks cannot wait for a long poll
-    // interval. They ask the embed endpoint only (no browser scan) and back off on failure; the heavy
+    // interval. They open only the due posts' own pages (no timeline scan) and back off on failure; the heavy
     // lane keeps them from overlapping a cycle, and the single-flight guard keeps ticks from queueing.
     if (live && telegram && config.x.enabled) every(60_000, () => {
       if (deadlines || stopped || !store.telegramPostsToRecheck(new Date().toISOString()).length) return Promise.resolve();
