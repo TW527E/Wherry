@@ -254,7 +254,7 @@ test('Telegram marks photos, every album item, videos and text without leaking a
   }
   assert.deepEqual(text.link_preview_options, { is_disabled: true });
   assert.equal(JSON.parse(calls[4]!.body).text, 'example body');
-  assert.equal(JSON.parse(calls[4]!.body).link_preview_options, undefined);
+  assert.deepEqual(JSON.parse(calls[4]!.body).link_preview_options, { is_disabled: true }, 'nor does a plain post get a card repeating it');
 });
 
 test('mixed photos and videos go out as one Telegram album and one Sharkey note in order; a Bluesky post refuses the mix', async t => {
@@ -273,7 +273,7 @@ test('mixed photos and videos go out as one Telegram album and one Sharkey note 
   const album = JSON.parse(field(calls[0]!.body, 'media')!);
   assert.deepEqual(album.map((item: Record<string, any>) => [item.type, item.media]), [['video', 'attach://video0'], ['photo', 'attach://photo1'], ['video', 'attach://video2']]);
   assert.ok(album.every((item: Record<string, any>) => item.has_spoiler === true), 'every item, video included, is hidden');
-  assert.match(album[0].caption, /原文連結/);
+  assert.match(album[0].caption, /X 原文/);
   assert.match(calls[0]!.body, /filename="crosspost-0\.mp4"[\s\S]*filename="crosspost-1\.jpg"[\s\S]*filename="crosspost-2\.mp4"/);
   assert.deepEqual(ref.messageIds, [1, 2, 3]);
 

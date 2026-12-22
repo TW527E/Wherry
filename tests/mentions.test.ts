@@ -7,7 +7,7 @@ import { loadConfig } from '../src/config.js';
 import { createRuntime } from '../src/app.js';
 import { Engine } from '../src/engine.js';
 import { Store } from '../src/store.js';
-import { renderXMentions, sliceMentions } from '../src/mentions.js';
+import { renderXMentions, sliceRanges } from '../src/mentions.js';
 import { parseTweetText } from '../src/platforms/x.js';
 import { BlueskyClient, resolveBlueskyMentions } from '../src/platforms/bluesky.js';
 import { splitText } from '../src/text.js';
@@ -58,7 +58,7 @@ test('splitting never cuts a mention in half', () => {
   const text = `${'x'.repeat(299)}@alice`;
   const chunks = splitText(text, { graphemes: 300 }, [mention]);
   assert.deepEqual(chunks, ['x'.repeat(299), '@alice']);
-  assert.deepEqual(chunks.map((chunk, index) => sliceMentions([mention], index * 299, index * 299 + chunk.length)), [[], [{ ...mention, start: 0, end: 6 }]]);
+  assert.deepEqual(chunks.map((chunk, index) => sliceRanges([mention], index * 299, index * 299 + chunk.length)), [[], [{ ...mention, start: 0, end: 6 }]]);
   assert.throws(() => splitText('@alice', { graphemes: 3 }, [{ start: 0, end: 6 }]), /mention exceeds/);
   assert.throws(() => splitText('plain', { graphemes: 5 }, [{ start: 4, end: 99 }]), /Invalid protected text range/);
 });
@@ -168,4 +168,10 @@ test('Bluesky publishes a mapped handle as a mention facet and refuses an unreso
   const unresolved = bodies[0]!.mentions.map(({ handle, start, end }) => ({ handle, start, end }));
   await assert.rejects(client.publish({ key: 'k2', sourcePostId: '2', text: bodies[0]!.text, mentions: unresolved, media: [] }, { idempotencyKey: 'k2' }), /resolved DIDs/);
   assert.equal(records.length, 1, 'an unresolved mention never reaches the createRecord mutation');
+  const words = '引用 friend 的推文', text = `🎄 看這個 https://a.example\n\n${words}`;
+  await client.publish({ key: 'k3', sourcePostId: '3', text, cw: '注意', media: [], links: [{ start: text.length - words.length, end: text.length, url: 'https://fixupx.com/friend/status/2' }] }, { idempotencyKey: 'k3' });
+  const { text: sent, facets } = records[1]!;
+  assert.ok(sent.startsWith('CW: 注意'));
+  assert.deepEqual(facets.map((facet: any) => [Buffer.from(sent).subarray(facet.index.byteStart, facet.index.byteEnd).toString(), facet.features[0].uri]),
+    [['https://a.example', 'https://a.example/'], [words, 'https://fixupx.com/friend/status/2']], 'linked words count in bytes, after the warning');
 });

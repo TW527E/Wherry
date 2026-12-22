@@ -1,5 +1,5 @@
 import { cleanXLinks } from './text.js';
-import type { Destination, SourcePost, TextMention } from './types.js';
+import type { Destination, SourcePost, TextMention, TextRange } from './types.js';
 
 export type MentionTargets = Partial<Record<Destination, string>>;
 export interface MentionText { text: string; mentions: TextMention[] }
@@ -10,10 +10,9 @@ export function normalizeXHandle(value: string): string {
   return handle.toLowerCase();
 }
 
-function validDomain(value: string): boolean {
-  return value.length <= 253 && value.includes('.') && /^[a-z]/i.test(value.split('.').at(-1)!)
-    && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
-}
+const validDomain = (value: string): boolean =>
+  value.length <= 253 && value.includes('.') && /^[a-z]/i.test(value.split('.').at(-1)!)
+  && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 
 export function normalizeMentionTarget(destination: string, value: string): string {
   const handle = value.trim().replace(/^@/, '');
@@ -37,17 +36,16 @@ export function normalizeMentionTarget(destination: string, value: string): stri
 
 export function validTextMentions(text: string, mentions: TextMention[]): boolean {
   let end = 0;
-  return mentions.every(mention => {
-    const valid = Number.isSafeInteger(mention.start) && Number.isSafeInteger(mention.end)
-      && mention.start >= end && mention.end > mention.start && mention.end <= text.length
-      && typeof mention.handle === 'string' && mention.handle.length > 0
-      && text.slice(mention.start, mention.end).toLowerCase() === `@${mention.handle}`.toLowerCase();
-    end = mention.end;
-    return valid;
+  return mentions.every(m => {
+    const ok = Number.isSafeInteger(m.start) && Number.isSafeInteger(m.end)
+      && m.start >= end && m.end > m.start && m.end <= text.length
+      && typeof m.handle === 'string' && m.handle.length > 0
+      && text.slice(m.start, m.end).toLowerCase() === `@${m.handle}`.toLowerCase();
+    end = m.end;
+    return ok;
   });
 }
 
-/** Text rewrites must carry source offsets with them; repeated bare @text is not a second mention. */
 export function mapMentionText(body: MentionText, transform: (text: string) => string): MentionText {
   let text = '', cursor = 0;
   const mentions: TextMention[] = [];
@@ -75,7 +73,6 @@ export function renderXMentions(post: SourcePost, destination: Destination, mapp
       text += `@${handle}`;
       mentions.push({ handle, start, end: text.length });
     } else {
-      // A URL needs boundaries even when the original @mention touches CJK text or punctuation.
       if (text && !/\s$/u.test(text)) text += ' ';
       text += `https://x.com/${mention.handle}`;
       if (mention.end < post.text.length && !/^\s/u.test(post.text.slice(mention.end))) text += ' ';
@@ -85,7 +82,6 @@ export function renderXMentions(post: SourcePost, destination: Destination, mapp
   return { text: text + cleanXLinks(post.text.slice(cursor)), mentions };
 }
 
-export function sliceMentions(mentions: TextMention[], start: number, end: number): TextMention[] {
-  return mentions.filter(mention => mention.start >= start && mention.end <= end)
-    .map(mention => ({ ...mention, start: mention.start - start, end: mention.end - start }));
+export function sliceRanges<T extends TextRange>(ranges: T[], start: number, end: number): T[] {
+  return ranges.filter(r => r.start >= start && r.end <= end).map(r => ({ ...r, start: r.start - start, end: r.end - start }));
 }

@@ -201,6 +201,7 @@ test('a manual-mirror review offers the candidates as buttons and one tap links 
   assert.ok([older, newer, close].every(code => edits()[0]!.text.includes(code)), 'codes stay available for multi-candidate replies');
   // Backing out restores the original three choices; picking again offers the candidates again.
   await tap('rev:c:back');
+  await notifications.flush();
   assert.equal(store.getReviewNotice(10, '1')!.state, 'offered');
   assert.deepEqual(keys(edits()[1]!).map(button => button.callback_data), ['rev:a', 'rev:s', 'rev:m']);
   await tap('rev:m');

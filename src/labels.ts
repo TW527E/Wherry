@@ -1,17 +1,8 @@
-/**
- * zh-Hant labels for the state, classification and reason codes the store records. Shared by the web
- * UI (shipped to the page as JSON) and the Telegram replies, so the owner never has to decode
- * `long_x_post_requires_manual_review`. An unknown code falls back to itself.
- */
 export const LABELS: Record<string, string> = {
-  // Batch and job states
   open: '收集串文中', sealed: '已封存', review: '等你決定', mirror: '手動鏡像', ignored: '不同步',
   pending: '等待發送', running: '發送中', succeeded: '已送達', failed: '失敗', unknown: '結果不明', cancelled: '已取消',
   retracted: '已刪除副本',
-  // Post classifications
   baseline: '基準快照', collecting: '收集中', ready: '會同步', manual_mirror: '手動鏡像', mirror_review: '待確認', unsupported: '不支援', deleted: 'X 原文已刪除或編輯',
-  // Reasons
-  // No longer produced (GIFs now sync as video); kept so posts held under it before still read in zh-Hant.
   animated_video_not_supported: 'GIF 動畫不支援',
   branch_in_thread: '串文出現分支',
   collected_before_mixed_media: '升級前收集的圖片影片混合貼文，媒體可能不完整，請手動發布',
@@ -36,7 +27,10 @@ export const LABELS: Record<string, string> = {
   outbound_known: '本程式同步過去的貼文',
   outbound_possible: '疑似本程式同步的貼文（發送結果未確認）',
   owner_confirmed_new_content: '你已批准',
+  already_decided: '你已經決定過了，不用再通知',
   owner_override: '你已手動處理',
+  owner_retracted: '你已撤回，其他平台的副本會刪除',
+  schedule_replaced: '已改成編輯後的版本',
   owner_manually_deleted: '你已確認手動刪除 Telegram 副本',
   parent_author_unknown: '無法判斷回覆對象',
   poll_details_unavailable: '投票資料不完整',
@@ -55,43 +49,64 @@ export const LABELS: Record<string, string> = {
   thread_is_not_linear: '串文有分支，不自動攤平',
   unique_text_and_media_match: '與你的下游貼文相同',
   video_exceeds_duration_limit: '影片超過 140 秒',
-  // No longer produced (mixed media now syncs); kept so posts held under it before still read in zh-Hant.
   video_must_be_the_only_attachment: '影片不能與其他附件混用',
   video_poster_repaired: '原本把影片封面誤判成圖片，已修正，可以發布',
+  video_source_recovered: '已讀到影片的下載網址，可以發布',
   video_sync_disabled: '影片同步未啟用',
   x_post_deleted: 'X 原文已刪除，其他平台的副本也會刪除',
+  x_edit_not_synced: '發出後才在 X 編輯，新版無法自動替換，其他平台仍是舊版',
+  x_edit_replaced: 'X 原文已編輯，已換成新版',
+  x_edit_publishable: '編輯後的版本可以發布了',
   x_post_edited: 'X 原文已編輯，舊版的副本會刪除（新版另外同步）',
-  x_video_has_no_downloadable_source: '影片沒有可下載的來源',
+  x_post_unconfirmed: '時間軸上看不到，也無法向 X 確認原文還在不在',
+  'Batch no longer approved for publication': '這批已經不發了',
+  x_video_has_no_downloadable_source: '沒能從 X 讀到影片的下載網址',
 };
 
-/** "中文說明（code）" for plain-text channels, keeping the code greppable in logs and docs. */
 export function describe(code: string | undefined): string {
   if (!code) return '';
-  const label = LABELS[code];
-  return label ? `${label}（${code}）` : code;
+  return LABELS[code] ? `${LABELS[code]}（${code}）` : code;
 }
+
+export function ago(iso: string): string {
+  const minutes = Math.round((Date.now() - Date.parse(iso)) / 60_000);
+  return !(minutes >= 1) ? '剛剛' : minutes < 60 ? `${minutes} 分鐘前` : minutes < 1440 ? `${Math.round(minutes / 60)} 小時前` : `${Math.round(minutes / 1440)} 天前`;
+}
+
+/** Added to a quote's link when some of the quoted media is missing. */
+export const QUOTE_MEDIA_MISSING = '（有圖片或影片沒收錄）';
 
 export const PLATFORM_NAMES: Record<string, string> = { x: 'X', bluesky: 'Bluesky', sharkey: 'Sharkey', telegram: 'Telegram', argon: 'Argon 說說', local: '本地排程' };
 const P = (platform: string): string => PLATFORM_NAMES[platform] ?? platform;
 const L = (code: string): string => LABELS[code] ?? code;
 const ACTIONS: Record<string, string> = { approve: '批准發布', skip: '略過', mirror: '標記為手動鏡像' };
 
-/**
- * The event log is written in English for greppable logs; these patterns turn the messages the code
- * emits into zh-Hant for the Web UI. Order matters: the generic `platform: error` pattern is last.
- * A message nothing matches returns undefined, and the UI shows it raw behind a disclosure.
- */
+// Order matters: generic `platform: error` patterns stay last.
 const EVENTS: Array<[RegExp, (...m: string[]) => string]> = [
   [/^\[preview\] (\w+) (part|footer): ([\s\S]*)$/, (d, k, t) => `預覽：本來會發到 ${P(d)} 的${k === 'footer' ? '頁尾' : '內容'}：${t}`],
   [/^(\w+): (\d+) new records from (\d+) collected( \(baseline only\))?; newest=\S+ baseline=\S+(?: — ([\s\S]*))?$/,
     (p, added, seen, base, warn) => `${P(p)}：讀到 ${seen} 則，${base ? '首次掃描，只建立基準' : added === '0' ? '沒有新貼文' : `新增 ${added} 則`}${warn ? `；警告：${warn}` : ''}`],
   [/^(\w+): delivered (\d+) parts$/, (d, n) => `${P(d)}：已送出 ${n} 則`],
+  [/^\[preview\] (\w+) edit: ([\s\S]*)$/, (d, t) => `預覽：本來會把 ${P(d)} 上的內容改成：${t}`],
   [/^\[preview\] (\w+) delete: /, d => `預覽：本來會刪除 ${P(d)} 上的副本`],
+  [/^X post (\d+) was edited \(now (\d+)\) before it went out/, id => `X 原文 ${id} 在發出前編輯過，已換成新版`],
+  [/^X post (\d+) was edited \(now (\d+)\) after it went out; bringing/, id => `X 原文 ${id} 在發出後編輯過，正在把其他平台上的副本更新成新版`],
+  [/^(\w+): updated (\d+) parts to the edited version$/, (d, n) => `${P(d)}：已把 ${n} 則改成編輯後的內容`],
+  [/^(\w+): could not edit a copy of a post edited on X: ([\s\S]*) \(will retry\)$/, (d, e) => `${P(d)}：暫時改不了內容，會再重試：${e}`],
+  [/^(\w+): could not edit a copy of a post edited on X: ([\s\S]*)$/, (d, e) => `${P(d)}：X 原文已編輯，但這裡的內容改不了，仍是舊版；可以按重試，或自己處理：${e}`],
+  [/^X post (\d+) was edited \(now (\d+)\) after it went out; its copies could not/, (_id, latest) => `有一則在發出後才編輯（https://x.com/i/status/${latest}），新版無法自動替換，其他平台仍是舊版；需要的話請自己處理`],
+  [/^The edited version of held X post (\d+) can be published now\..* send \/approve (\S+) to publish it$/, (id, batch) => `先前擋下的 X 貼文 ${id} 編輯後可以發布了。如果你還沒手動貼過，傳送 /approve ${batch} 即可發布`],
   [/^X post (\d+) was edited \(now (\d+)\); removing its copies from (.+)$/, (id, latest, list) => `X 原文 ${id} 已編輯為 ${latest}，${list.startsWith('nowhere') ? '舊版還沒同步出去，不會再發' : `正在刪除 ${list.split(', ').map(P).join('、')} 上的舊版副本`}`],
   [/^X post (\d+) was deleted; removing its copies from (.+)$/, (id, list) => `X 原文 ${id} 已刪除，${list.startsWith('nowhere') ? '還沒同步出去，不會再發' : `正在刪除 ${list.split(', ').map(P).join('、')} 上的副本`}`],
   [/^(\w+): removed the copies of a post deleted on X$/, d => `${P(d)}：已刪除 X 原文已刪的副本`],
+  [/^(\w+): removed the copies of a post you withdrew$/, d => `${P(d)}：已刪除你撤回的貼文`],
+  [/^(\w+): could not remove a copy of a post (?:deleted on X|edited on X|you withdrew): ([\s\S]*) \(will retry\)$/, (d, e) => `${P(d)}：副本暫時刪不掉，會再重試：${e}`],
+  [/^(\w+): could not remove a copy of a post you withdrew: ([\s\S]*)$/, (d, e) => `${P(d)}：你撤回的貼文刪不掉（Telegram 超過 48 小時只能手動刪）：${e}`],
+  [/^(\w+): could not remove a copy of a post edited on X: ([\s\S]*)$/, (d, e) => `${P(d)}：X 原文已編輯，但舊版刪不掉，所以新版還沒發（Telegram 超過 48 小時只能手動刪；刪掉後按重試就會發新版）：${e}`],
   [/^(\w+): could not remove a copy of a post deleted on X: ([\s\S]*)$/, (d, e) => `${P(d)}：X 原文已刪，但副本刪不掉（Telegram 超過 48 小時只能手動刪）：${e}`],
-  [/^X deletion check skipped/, () => '這次沒檢查 X 原文是否被刪：嵌入端點連一則確定存在的貼文都查不到'],
+  [/^The video of held X post (\d+) can be downloaded now\..* send \/approve (\S+) to publish it$/, (id, batch) => `先前擋下的 X 影片貼文 ${id} 現在讀得到影片了。如果你還沒手動貼過，傳送 /approve ${batch} 即可發布`],
+  [/^X posts between (\S+) and (\S+) were out of reach/, (from, to) => `X 在 ${from} 到 ${to} 之間的貼文太多，沒能全部讀到，沒讀到的不會同步；還需要的請自己貼到其他平台`],
+  [/^X deletion check skipped/, () => '這次沒檢查 X 原文是否被刪：連一則確定存在的貼文都無法從 X 確認'],
   [/^(\w+) collection failed: ([\s\S]*)$/, (p, e) => `讀取 ${P(p)} 失敗：${e}`],
   [/^Service started in (\w+) mode on \S+$/, m => `服務已啟動（${m === 'live' ? '正式模式' : '預覽模式'}）`],
   [/^Service cycle failed: ([\s\S]*)$/, e => `定期檢查失敗：${e}`],
@@ -99,9 +114,13 @@ const EVENTS: Array<[RegExp, (...m: string[]) => string]> = [
   [/^Background task failed: ([\s\S]*)$/, e => `背景工作失敗：${e}`],
   [/^Telegram update handling failed: ([\s\S]*)$/, e => `處理 Telegram 訊息失敗：${e}`],
   [/^Telegram command polling failed: ([\s\S]*)$/, e => `讀取 Telegram 指令失敗：${e}`],
+  [/^Telegram command polling recovered after (\d+) failures$/, n => `又讀得到 Telegram 指令了（之前連續失敗 ${n} 次）`],
   [/^Telegram command failed: ([\s\S]*)$/, e => `Telegram 指令執行失敗：${e}`],
   [/^Telegram setMyCommands failed: ([\s\S]*)$/, e => `設定 Telegram 指令選單失敗：${e}`],
   [/^Telegram reminder update failed; saved choice will be retried: ([\s\S]*)$/, e => `更新 Telegram 提醒失敗，會再重試：${e}`],
+  [/^Telegram deletion notice update failed: ([\s\S]*)$/, e => `更新 Telegram 刪除通知失敗：${e}`],
+  [/^(\S+) is still unpublished (\d+) min after it should have sealed: no fresh enough (\w+) scan/, (b, min, p) => `批次 ${b} 已經比預定晚了 ${min} 分鐘還沒發出：一直讀不到 ${P(p)} 的最新內容。要現在就發，傳送 /approve ${b}`],
+  [/^Removed a video poster the X collector had stored as a photo/, () => '已清掉誤存成照片的影片封面，這則恢復為單純的影片貼文'],
   [/^Telegram review notice update failed; will retry: ([\s\S]*)$/, e => `更新 Telegram 待決通知失敗，會再重試：${e}`],
   [/^Could not delete uploaded session message: ([\s\S]*)$/, e => `無法刪除你上傳的 session 訊息：${e}`],
   [/^X session uploaded via Telegram for @(\S*); authenticated=(\w+); messageDeleted=(\w+)$/,
@@ -125,9 +144,13 @@ const EVENTS: Array<[RegExp, (...m: string[]) => string]> = [
   [/^Owner confirmed the Telegram copies were manually deleted$/, () => '你已確認手動刪除 Telegram 副本，工作已完成'],
   [/^Owner reconciled an unknown delivery/, () => '你確認了結果不明的發送，未確認的部分會重新發送'],
   [/^Owner backfilled \S+ to ([\w, ]+)$/, d => `你把一則已同步的推文補發到 ${d.split(', ').map(P).join('、')}`],
+  [/^Owner paused publishing$/, () => '你暫停了發布；讀取照常，刪除副本也照常'],
+  [/^Owner resumed publishing$/, () => '你恢復了發布'],
+  [/^Owner withdrew \S+ from (.+)$/, list => list === 'a delivery in progress' ? '你撤回了一則正在發送的貼文' : `你撤回了一則貼文，正在從 ${list.split(', ').map(P).join('、')} 刪除`],
   [/^Owner action: (\w+)$/, a => `你的操作：${ACTIONS[a] ?? a}`],
   [/^No publisher configured for (\w+)$/, d => `${P(d)} 沒有設定發布器`],
   [/^Dropped (\d+) baseline history posts/, n => `清掉 ${n} 則誤登記為手動鏡像的舊貼文`],
+  [/^(x|bluesky|sharkey|telegram|argon): ([\s\S]*) \(will retry\)$/, (d, e) => `${P(d)} 這次沒發出去，會再重試：${e}`],
   [/^(x|bluesky|sharkey|telegram|argon): ([\s\S]*)$/, (d, e) => `${P(d)} 發送失敗：${e}`],
 ];
 
