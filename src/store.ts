@@ -2,6 +2,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { migrate } from './migrations.js';
 import { normalizeMentionTarget, normalizeXHandle, type MentionTargets } from './mentions.js';
 import { normalizeText, similarity } from './text.js';
 import type { Batch, Classification, Destination, EventRecord, Job, JobState, Reminder, ReminderState, RemoteRef, ReviewNotice, ReviewNoticeState, SourcePlatform, SourcePost, StoredPost } from './types.js';
@@ -22,31 +23,17 @@ export function inWrittenOrder(a: SourcePost, b: SourcePost): number {
   return a.createdAt.localeCompare(b.createdAt) || (a.platform === 'x' ? first.length - second.length : 0) || first.localeCompare(second);
 }
 
-const schema = `
-  PRAGMA journal_mode=WAL;
-  PRAGMA foreign_keys=ON;
-  PRAGMA busy_timeout=5000;
-  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS posts (key TEXT PRIMARY KEY, platform TEXT NOT NULL, external_id TEXT NOT NULL, payload TEXT NOT NULL, classification TEXT NOT NULL, reason TEXT NOT NULL, batch_id TEXT, first_seen_at TEXT NOT NULL, checked_at TEXT, UNIQUE(platform,external_id));
-  CREATE INDEX IF NOT EXISTS posts_batch ON posts(batch_id);
-  CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, platform TEXT NOT NULL, root_id TEXT NOT NULL, root_created_at TEXT NOT NULL, cutoff_at TEXT NOT NULL, settle_at TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS mirrors (id TEXT PRIMARY KEY, post_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, expires_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', matched_x_id TEXT);
-  CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, aggregate_id TEXT NOT NULL, destination TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due_at TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, UNIQUE(kind,aggregate_id,destination));
-  CREATE TABLE IF NOT EXISTS steps (job_id TEXT NOT NULL REFERENCES jobs(id), step_key TEXT NOT NULL, state TEXT NOT NULL, content TEXT NOT NULL, result TEXT, started_at TEXT NOT NULL, PRIMARY KEY(job_id,step_key));
-  CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL, entity_id TEXT);
-  CREATE TABLE IF NOT EXISTS manual_x_links (mirror_id TEXT NOT NULL REFERENCES mirrors(id), x_id TEXT NOT NULL, PRIMARY KEY(mirror_id,x_id));
-  CREATE TABLE IF NOT EXISTS native_copies (source_key TEXT NOT NULL, platform TEXT NOT NULL, copy_id TEXT NOT NULL, PRIMARY KEY(source_key,platform,copy_id));
-  CREATE TABLE IF NOT EXISTS reminders (message_id INTEGER NOT NULL, chat_id TEXT NOT NULL, aggregate_id TEXT NOT NULL, mirror_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'offered', x_url TEXT, at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, synced_revision INTEGER NOT NULL DEFAULT 0, edit_after TEXT, PRIMARY KEY(chat_id,message_id));
-  CREATE TABLE IF NOT EXISTS review_notices (batch_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'offered', synced_sig TEXT NOT NULL DEFAULT '', edit_after TEXT, at TEXT NOT NULL);
-`;
-
 export class Store {
   readonly db: DatabaseSync;
   constructor(private readonly path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
-    this.db.exec(schema);
-    if (path !== ':memory:') chmodSync(path, 0o600);
+    try {
+      this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+      migrate(this.db, path, () => this.acquireRuntimeLock());
+      if (path !== ':memory:') chmodSync(path, 0o600);
+      this.db.exec('PRAGMA journal_mode=WAL');
+    } catch (error) { this.db.close(); throw error; }
   }
 
   private get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -55,10 +42,11 @@ export class Store {
 
   /** Exclusive SQLite lock on a sidecar file: kernel-released on crash and shared across containers. */
   acquireRuntimeLock(): () => void {
-    const lock = new DatabaseSync(`${this.path}.lock`);
+    const lockPath = `${this.db.location() ?? this.path}.lock`;
+    const lock = new DatabaseSync(lockPath);
     try {
       lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;');
-      chmodSync(`${this.path}.lock`, 0o600);
+      chmodSync(lockPath, 0o600);
     } catch (error) {
       lock.close();
       if ((error as { errcode?: number }).errcode !== 5) throw error;

@@ -112,6 +112,7 @@ const EVENTS: Array<[RegExp, (...m: string[]) => string]> = [
   [/^X deletion check skipped/, () => '這次沒檢查 X 原文是否被刪：連一則確定存在的貼文都無法從 X 確認'],
   [/^(\w+) collection failed: ([\s\S]*)$/, (p, e) => `讀取 ${P(p)} 失敗：${e}`],
   [/^Service started in (\w+) mode on \S+$/, m => `服務已啟動（${m === 'live' ? '正式模式' : '預覽模式'}）`],
+  [/^Database upgraded to version (\d+); the previous one is kept as (\S+)$/, (v, file) => `資料庫已升級到第 ${v} 版，升級前的備份在資料目錄的 ${file}`],
   [/^Service cycle failed: ([\s\S]*)$/, e => `定期檢查失敗：${e}`],
   [/^Startup cycle failed: ([\s\S]*)$/, e => `啟動後第一次檢查失敗：${e}`],
   [/^Background task failed: ([\s\S]*)$/, e => `背景工作失敗：${e}`],
