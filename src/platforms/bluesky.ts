@@ -5,7 +5,7 @@ import { graphemes } from '../text.js';
 import { validTextMentions, type MentionText } from '../mentions.js';
 import type { AppConfig } from '../config.js';
 import { BLUESKY_SENSITIVE_LABELS, isSensitiveContent, warningPrefix } from '../content-warning.js';
-import type { Attachment, Collector, HttpOptions, PreparedVideo, PublishContext, Publisher, PublishPart, RemoteRef, SourcePost, SourceSnapshot, Transport } from '../types.js';
+import type { Attachment, Collector, HttpOptions, PreparedVideo, PublishContext, Publisher, PublishPart, RemoteRef, SourcePost, SourceSnapshot, Transport, XPostState } from '../types.js';
 import { DESTINATION_MAX_MEDIA } from '../media.js';
 import {
   PlatformError, canonicalJson, httpsBase, isoDate, jsonBody, nonempty, object, own,
@@ -106,6 +106,27 @@ function blob(value: unknown): JsonObject | undefined {
     ? { $type: 'blob', ref: { $link: ref.$link }, mimeType: item.mimeType, size: item.size } : undefined;
 }
 
+/** Apps shorten the links they show, so the full address is only in the facets. */
+function withFullLinks(text: string, facets: unknown): string {
+  if (!Array.isArray(facets)) return text;
+  const bytes = Buffer.from(text, 'utf8');
+  const links = facets.map(object).flatMap(facet => {
+    const index = object(facet?.index), start = index?.byteStart, end = index?.byteEnd;
+    const uri = Array.isArray(facet?.features) ? webUrl(facet.features.map(object).find(f => f?.$type === 'app.bsky.richtext.facet#link')?.uri) : undefined;
+    return uri && Number.isSafeInteger(start) && Number.isSafeInteger(end) && Number(start) >= 0 && Number(end) > Number(start) && Number(end) <= bytes.length
+      ? [{ start: Number(start), end: Number(end), uri }] : [];
+  }).sort((a, b) => a.start - b.start);
+  let out = '', cursor = 0;
+  for (const { start, end, uri } of links) {
+    if (start < cursor) continue;
+    const shown = bytes.subarray(start, end).toString('utf8'), bare = uri.replace(/^https?:\/\/(?:www\.)?/, '');
+    const shortened = shown.replace(/^https?:\/\/(?:www\.)?/, '').replace(/(?:\.{3}|…)$/, '').replace(/\/$/, '');
+    out += bytes.subarray(cursor, start).toString('utf8') + (bare.startsWith(shortened) ? uri : `${shown} ${uri}`);
+    cursor = end;
+  }
+  return out + bytes.subarray(cursor).toString('utf8');
+}
+
 function parsePost(entry: unknown, accountId: string, pds: string): { post?: SourcePost; valid: boolean } {
   const item = object(entry), view = object(item?.post), record = object(view?.record), author = object(view?.author);
   const parsedUri = parseUri(view?.uri);
@@ -146,7 +167,7 @@ function parsePost(entry: unknown, accountId: string, pds: string): { post?: Sou
     addLabels(self?.values, true);
   }
 
-  let text = record.text, quoteUrl: string | undefined;
+  let text = withFullLinks(record.text, record.facets), quoteUrl: string | undefined;
   const attachments: Attachment[] = [];
   const rawBlobUrl = (value: unknown): string | undefined => {
     const file = blob(value), cid = object(file?.ref)?.$link;
@@ -463,6 +484,17 @@ export class BlueskyClient implements Publisher, Collector {
     const target = parseUri(ref.uri ?? ref.id);
     if (!target) throw new PlatformError('Not a Bluesky post reference', { code: 'InvalidReference' });
     await this.authenticated('com.atproto.repo.deleteRecord', jsonBody({ repo: target.did, collection, rkey: target.key }), 'Bluesky post deletion', false);
+  }
+
+  /** Asks the account's own server: unlike the public AppView, it says outright that a record does not exist. */
+  async postState(id: string): Promise<XPostState | undefined> {
+    const target = parseUri(id);
+    if (!target) return undefined;
+    try {
+      const { pds } = await this.discover();
+      const record = object(await requestJson(this.transport, `${pds}/xrpc/com.atproto.repo.getRecord?${new URLSearchParams({ repo: target.did, collection, rkey: target.key })}`, { method: 'GET' }, 'Bluesky post lookup'));
+      return record?.uri === id ? { state: 'live' } : undefined;
+    } catch (error) { return object(error)?.code === 'RecordNotFound' ? { state: 'gone' } : undefined; }
   }
 
   async collect(since?: string): Promise<SourceSnapshot> {

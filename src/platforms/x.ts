@@ -3,12 +3,14 @@ import { load } from 'cheerio';
 import type { AnyNode } from 'domhandler';
 import type { AppConfig } from '../config.js';
 import { mapMentionText, type MentionText } from '../mentions.js';
-import type { Attachment, Collector, PollSnapshot, SourcePost, SourceSnapshot, TextMention, Transport, XPostState } from '../types.js';
+import type { Attachment, Collector, PollSnapshot, PublishContext, Publisher, PublishPart, RemoteRef, SourcePost, SourceSnapshot, TextMention, Transport, XPostState } from '../types.js';
 import { parseXPoll, X_POLL_SELECTOR } from './x-poll.js';
 import { isVideoPoster } from '../text.js';
-import { object, positiveInteger } from './parse.js';
+import { object, PlatformError, positiveInteger } from './parse.js';
 import { isPageData, liveState, readPageTweets, reportsMissing, type PageTweet } from './x-page-data.js';
 import { resolveBrowserPlan, verifyBrowserPlan } from './browser.js';
+import { allowedHosts, guardRoutes } from './x-guard.js';
+import { createPost, deletePost } from './x-publish.js';
 import { buildSessionFile, type SessionFile, type StorageState } from './session.js';
 
 export type TweetFacts = Omit<SourcePost, 'createdAt'> & { createdAt?: string };
@@ -16,7 +18,6 @@ export interface SessionCheck { authenticated: boolean; account?: string }
 
 const statusPath = /^\/(?:[^/]+)\/status\/(\d+)/;
 const shortLinkPattern = /https?:\/\/t\.co\/[A-Za-z0-9]+/gi;
-const allowedHosts = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com', 'twimg.com', 'pbs.twimg.com', 'video.twimg.com']);
 const UNREAD_RETRY_MS = 10 * 60_000;
 const CATCH_UP_MS = 30 * 60_000;
 const CATCH_UP_ROUNDS = 30;
@@ -39,7 +40,6 @@ async function withContext<T>(config: AppConfig['x'], headless: boolean, run: (c
 }
 
 const isShortLinkHost = (host: string): boolean => { const h = host.toLowerCase(); return h === 't.co' || h.endsWith('.t.co'); };
-const isAllowedXHost = (host: string): boolean => { const h = host.toLowerCase(); return allowedHosts.has(h) || h.endsWith('.x.com') || h.endsWith('.twimg.com') || h.endsWith('.twitter.com'); };
 
 export function hasSensitiveWarning(chromeText: string): boolean {
   return /(?:may contain|includes?|含有|可能包含|包含)[^。\n]{0,40}(?:sensitive|敏感)/i.test(chromeText)
@@ -184,14 +184,6 @@ async function settledArticleCount(page: Page, ticks: number, signal?: AbortSign
   return lastCount;
 }
 
-async function guardRoutes(page: Page): Promise<void> {
-  await page.route('**/*', async route => {
-    const req = route.request(), url = new URL(req.url());
-    if (['http:', 'https:'].includes(url.protocol) && isAllowedXHost(url.hostname) && ['GET', 'HEAD'].includes(req.method())) await route.continue();
-    else await route.abort();
-  });
-}
-
 async function sessionAuthenticated(page: Page, handle: string): Promise<SessionCheck> {
   await page.goto(`https://x.com/${encodeURIComponent(handle)}/with_replies`, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
   const switcher = page.locator('[data-testid="SideNav_AccountSwitcher_Button"]');
@@ -201,8 +193,10 @@ async function sessionAuthenticated(page: Page, handle: string): Promise<Session
   return account && account.toLowerCase() !== handle.toLowerCase() ? { authenticated: false, account } : { authenticated: true };
 }
 
-export class XCollector implements Collector {
+/** Reads the owner's X account through a signed-in browser and, when X_PUBLISH is on, posts to it the same way. */
+export class XClient implements Collector, Publisher {
   readonly platform = 'x' as const;
+  readonly destination = 'x' as const;
   private context?: BrowserContext;
   private page?: Page;
   private readonly shortLinks = new Map<string, string | null>();
@@ -212,6 +206,8 @@ export class XCollector implements Collector {
   private readonly unread = new Map<string, number>();
   private notes: string[] = [];
   private readonly fullTexts = new Map<string, string>();
+  private opening?: Promise<Page>;
+  private writing?: Promise<unknown>;
 
   constructor(private readonly config: AppConfig['x'], private readonly transport?: Transport, private readonly media?: { video: boolean; maxDownloadBytes: number }) {}
 
@@ -259,6 +255,30 @@ export class XCollector implements Collector {
     const status = await this.readStatus(tweetId);
     if (!status) return undefined;
     return status.tweet ? liveState(tweetId, status.tweet) : { state: 'gone' };
+  }
+
+  async publish(part: PublishPart, { parent }: PublishContext): Promise<RemoteRef> {
+    return this.write(page => createPost(page, this.config.handle, part, parent?.id));
+  }
+
+  async retract(ref: RemoteRef): Promise<void> {
+    const state = await this.postState(ref.id);
+    if (!state) throw new PlatformError('X: the copy to delete could not be opened', { transient: true });
+    if (state.state === 'gone') return;
+    if (state.state === 'edited') throw new PlatformError('X: this copy was edited by hand on X, so it has to be deleted there', { code: 'X_COPY_EDITED' });
+    await this.write(page => deletePost(page, this.config.handle, ref.id));
+  }
+
+  /** Writes get a tab of their own, in the browser the reader already has open: one profile can only be open once. */
+  private async write<T>(run: (page: Page) => Promise<T>): Promise<T> {
+    if (!this.config.publish) throw new PlatformError('X: X_PUBLISH is off, so nothing is written to X', { code: 'X_PUBLISH_OFF' });
+    if (this.writing) throw new PlatformError('X: another write is still running', { transient: true });
+    let page: Page;
+    try { page = await (await this.browserPage()).context().newPage(); }
+    catch (error) { throw new PlatformError(`X: the browser could not be opened: ${error instanceof Error ? error.message.split('\n')[0] : 'unknown error'}`, { transient: true }); }
+    const task = run(page).finally(() => page.close().catch(() => undefined));
+    this.writing = task.catch(() => undefined);
+    try { return await task; } finally { this.writing = undefined; }
   }
 
   private async resolveMedia(tweetId: string, signal?: AbortSignal): Promise<Attachment[] | undefined> {
@@ -476,8 +496,12 @@ export class XCollector implements Collector {
     return out;
   }
 
-  private async browserPage(): Promise<Page> {
-    if (this.page && !this.page.isClosed()) return this.page;
+  private browserPage(): Promise<Page> {
+    if (this.page && !this.page.isClosed()) return Promise.resolve(this.page);
+    return this.opening ??= this.openBrowser().finally(() => { this.opening = undefined; });
+  }
+
+  private async openBrowser(): Promise<Page> {
     if (this.context || this.page) await this.close().catch(() => undefined);
     this.context = await chromium.launchPersistentContext(this.config.profileDir, launchOptionsFor(this.config, this.config.headless));
     this.page = this.context.pages()[0] || await this.context.newPage();
@@ -579,7 +603,8 @@ export class XCollector implements Collector {
     };
   }
 
-  async close(): Promise<void> { await this.context?.close(); this.context = undefined; this.page = undefined; }
+  /** A write under way is allowed to finish: cutting it off would leave it unknown whether the post went out. */
+  async close(): Promise<void> { await this.writing; await this.context?.close(); this.context = undefined; this.page = undefined; }
 }
 
 export function loginInteractive(config: AppConfig['x'], options: { waitForEnter: () => Promise<void>; log?: (message: string) => void }): Promise<SessionCheck> {

@@ -1,10 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import type { AppConfig } from '../config.js';
 import { contentWarning, isSensitiveContent } from '../content-warning.js';
-import type { HttpOptions, PartSection, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, TextLink, Transport } from '../types.js';
+import { load } from 'cheerio';
+import type { AnyNode } from 'domhandler';
+import type { Attachment, Collector, HttpOptions, PartSection, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, TextLink, Transport, XPostState } from '../types.js';
+import { argonSignature } from '../formats.js';
 import { QUOTE_MEDIA_MISSING } from '../labels.js';
+import { argonPostId, argonSource } from '../store.js';
 import { htmlEscape, htmlWithLinks } from '../text.js';
-import { PlatformError, httpsBase, multipart, object, positiveInteger, requestJson, schemaError, uploadTimeout, webUrl } from './parse.js';
+import { PlatformError, httpsBase, isoDate, multipart, object, positiveInteger, requestJson, schemaError, uploadTimeout, warning, webUrl } from './parse.js';
 
 export type ArgonConfig = AppConfig['argon'];
 interface UploadedMedia { id: number; url: string; item: PreparedMedia }
@@ -43,8 +47,43 @@ function gmtDate(value: string | undefined, now: Date): string | undefined {
   return Number.isFinite(time) && time <= now.getTime() ? new Date(time).toISOString().slice(0, 19) : undefined;
 }
 
-export class ArgonClient implements Publisher {
+const BLOCKS = new Set(['p', 'div', 'figure', 'figcaption', 'blockquote', 'ul', 'ol', 'li', 'pre', 'details', 'summary', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'table', 'tr']);
+
+/** The words, links and media of a rendered 說說. */
+export function readShuoshuo(html: string): { text: string; attachments: Attachment[] } {
+  const $ = load(html, {}, false);
+  $('script, style, noscript').remove();
+  const attachments: Attachment[] = [];
+  let text = '';
+  const walk = (nodes: AnyNode[]): void => {
+    for (const node of nodes) {
+      if (node.type === 'text') { text += node.data.replace(/\s+/g, ' '); continue; }
+      if (node.type !== 'tag') continue;
+      const src = webUrl(node.attribs.src ?? $(node).find('source[src]').attr('src'));
+      if (node.name === 'br') text += '\n';
+      else if (node.name === 'img') {
+        // WordPress shows emoji as small pictures whose alt text is the character itself.
+        if (/\b(?:emoji|wp-smiley)\b/.test(node.attribs.class ?? '')) text += node.attribs.alt ?? '';
+        else attachments.push({ kind: 'image', alt: node.attribs.alt ?? '', ...(src ? { url: src } : {}) });
+      } else if (node.name === 'video') attachments.push({ kind: 'video', alt: '', mimeType: 'video/mp4', ...(src ? { url: src } : {}) });
+      else if (['audio', 'iframe', 'embed', 'object'].includes(node.name)) attachments.push({ kind: 'unknown', alt: '' });
+      else if (node.name === 'a') {
+        const url = webUrl(node.attribs.href), before = text.length;
+        walk(node.children);
+        const shown = text.slice(before).trim();
+        if (url && shown && shown !== node.attribs.href && shown !== url) text += ` ${url}`;
+      } else if (BLOCKS.has(node.name)) { text += '\n\n'; walk(node.children); text += '\n\n'; }
+      else walk(node.children);
+    }
+  };
+  walk($.root().contents().toArray());
+  return { text: text.replace(/[^\S\n]*\n[^\S\n]*/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), attachments };
+}
+
+export class ArgonClient implements Publisher, Collector {
   readonly destination = 'argon' as const;
+  readonly platform = 'argon' as const;
+  private authorId?: number;
   private readonly api: string;
   private readonly authorization: string;
   constructor(private readonly config: ArgonConfig, private readonly transport: Transport, private readonly now: () => Date = () => new Date()) {
@@ -104,8 +143,8 @@ export class ArgonClient implements Publisher {
     if (!blocks.length) throw new PlatformError('An Argon 說說 needs text or media', { code: 'EmptyContent' });
     let body = blocks.join('\n\n');
     if (isSensitiveContent(part)) body = details(`CW: ${contentWarning(part)}`, body);
-    const sourceUrl = part.sourceUrl && onX(part.sourceUrl);
-    if (sourceUrl && this.config.signature) body += `\n\n${this.config.signature.replaceAll('{url}', htmlEscape(sourceUrl))}`;
+    const signed = argonSignature(this.config, part.sourceUrl && onX(part.sourceUrl), part.sourceName);
+    if (signed) body += `\n\n${signed}`;
     return { body, media };
   }
 
@@ -143,5 +182,41 @@ export class ArgonClient implements Publisher {
     } catch (error) {
       if (!(error instanceof PlatformError && (error.status === 410 || error.code === 'rest_post_invalid_id'))) throw error;
     }
+  }
+
+  private read(path: string, operation: string): Promise<unknown> {
+    return this.call(`${this.api}/${path}`, { method: 'GET', headers: { authorization: this.authorization, accept: 'application/json' }, maxBytes: 8_000_000 }, operation, false);
+  }
+
+  async postState(id: string): Promise<XPostState | undefined> {
+    try {
+      const status = object(await this.read(`shuoshuo/${argonPostId(id)}?_fields=id,status`, 'Argon read 說說'))?.status;
+      return status === 'publish' ? { state: 'live' } : status === 'trash' ? { state: 'gone' } : undefined;
+    } catch (error) { return error instanceof PlatformError && error.code === 'rest_post_invalid_id' ? { state: 'gone' } : undefined; }
+  }
+
+  async collect(since?: string): Promise<SourceSnapshot> {
+    const fetchedAt = this.now().toISOString(), PAGE = 50;
+    if (this.authorId === undefined) {
+      const me = object(await this.read('users/me?_fields=id', 'Argon account lookup'));
+      if (!positiveInteger(me?.id)) throw schemaError('Argon account lookup');
+      this.authorId = me.id;
+    }
+    const accountId = String(this.authorId);
+    const query = new URLSearchParams({ author: accountId, status: 'publish', per_page: String(PAGE), orderby: 'date', order: 'desc', _fields: 'id,date_gmt,link,content,author' });
+    const listed = await this.read(`shuoshuo?${query}`, 'Argon list 說說');
+    if (!Array.isArray(listed)) throw schemaError('Argon list 說說');
+    const posts: SourcePost[] = [], warnings: string[] = [];
+    for (const raw of listed) {
+      const item = object(raw), content = object(item?.content), createdAt = typeof item?.date_gmt === 'string' ? `${item.date_gmt}Z` : undefined;
+      if (!item || !positiveInteger(item.id) || !isoDate(createdAt) || typeof content?.rendered !== 'string' || item.author !== this.authorId) { warnings.push(warning(undefined)); continue; }
+      const url = webUrl(item.link);
+      posts.push({
+        platform: 'argon', id: argonSource(item.id), authorId: accountId, createdAt: new Date(createdAt).toISOString(), ...readShuoshuo(content.rendered), ...(url ? { url } : {}),
+        replyToId: null, replyToAuthorId: null, relationKnown: true, visibility: content.protected === true ? 'restricted' : 'public', metadataComplete: true,
+      });
+    }
+    const oldest = posts.at(-1)?.createdAt, reached = !since || listed.length < PAGE || (oldest !== undefined && oldest <= since);
+    return { platform: 'argon', accountId, posts, fetchedAt, complete: reached, ...(reached ? {} : { watermark: oldest }), warnings };
   }
 }

@@ -4,7 +4,7 @@ import { isSensitiveContent, warningPrefix } from '../content-warning.js';
 import { nativePollPayload } from '../poll.js';
 import type { InlineButton, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, Transport } from '../types.js';
 import { DESTINATION_MAX_MEDIA } from '../media.js';
-import { fixupUrl, htmlEscape, htmlWithLinks, splitText } from '../text.js';
+import { fixupUrl, htmlEscape, htmlWithLinks, isArticleUrl, splitText } from '../text.js';
 import { PlatformError, multipart, nonempty, object, positiveInteger, requestJson, schemaError, uploadTimeout, type MultipartFile } from './parse.js';
 
 export type TelegramAudience = 'private' | 'public';
@@ -13,7 +13,7 @@ interface TelegramMessage { message_id: number; chat: { id: number | string }; m
 
 const MAX_TEXT = 4096;
 const MAX_CAPTION = 1024;
-const COPYABLE_COMMAND = /(?<=^|[\s（(])\/[a-z]+(?: [\w:.-]+)+/gm;
+const COPYABLE_COMMAND = /(?<=^|[\s（(])\/[a-z]+(?: [\w:./%-]+)+/gm;
 
 export function telegramMessageLinks(ref: RemoteRef): string[] {
   const chat = ref.chatId ?? '';
@@ -26,13 +26,18 @@ const nothingToEdit = (error: unknown): boolean => error instanceof PlatformErro
   && /message is not modified|message to edit not found|MESSAGE_ID_INVALID/i.test(error.message);
 
 // Suppress preview when sensitive (would bypass spoiler) or when only the trailing X link is present.
-const linkPreview = (part: PublishPart): { link_preview_options?: { is_disabled: true } } =>
-  isSensitiveContent(part) || !(part.links?.length || /https?:\/\//i.test(part.text)) ? { link_preview_options: { is_disabled: true } } : {};
+// A quoted tweet is named outright: Telegram would otherwise preview whichever link comes first.
+const linkPreview = (part: PublishPart): { link_preview_options?: { is_disabled: true } | { url: string } } => {
+  if (isSensitiveContent(part) || !(part.links?.length || /https?:\/\//i.test(part.text))) return { link_preview_options: { is_disabled: true } };
+  const quoted = part.links?.find(link => isArticleUrl(link.url));
+  return quoted ? { link_preview_options: { url: quoted.url } } : {};
+};
 
 const sentMedia = (part: PublishPart): Pick<RemoteRef, 'media'> => part.media.length
   ? { media: part.media.map(item => ({ sha256: item.sha256, ...(isSensitiveContent(part) ? { sensitive: true } : {}) })) } : {};
 
-const columnKeyboard = (buttons: InlineButton[]) => ({ inline_keyboard: buttons.map(b => [{ text: b.text, callback_data: b.data }]) });
+const button = (b: InlineButton) => b.url ? { text: b.text, url: b.url } : { text: b.text, callback_data: b.data };
+const columnKeyboard = (buttons: InlineButton[]) => ({ inline_keyboard: buttons.map(b => [button(b)]) });
 
 export class TelegramClient implements Publisher {
   readonly destination = 'telegram' as const;
@@ -114,7 +119,7 @@ export class TelegramClient implements Publisher {
       const files = await Promise.all(part.media.map((item, i) => file(item, `${kind(item)}${i}`, `crosspost-${i}`)));
       sent = await this.upload('sendMediaGroup', { chat_id: chatId, media: JSON.stringify(media), ...replyField }, files);
     } else {
-      const markup = part.buttons?.length ? { reply_markup: { inline_keyboard: [part.buttons.map(b => ({ text: b.text, callback_data: b.data }))] } } : {};
+      const markup = part.buttons?.length ? { reply_markup: { inline_keyboard: [part.buttons.filter(b => !b.url).map(button), ...part.buttons.filter(b => b.url).map(b => [button(b)])] } } : {};
       sent = [await this.call<TelegramMessage>('sendMessage', {
         chat_id: chatId, text: rendered, parse_mode: 'HTML', ...linkPreview(part), ...(reply ? { reply_parameters: reply } : {}), ...markup,
       })];
@@ -124,7 +129,7 @@ export class TelegramClient implements Publisher {
   }
 
   private render(part: PublishPart, audience: TelegramAudience): string {
-    const link = audience === 'public' && part.sourceUrl ? `\n\n<a href="${htmlEscape(part.sourceUrl)}">X 原文</a>` : '';
+    const link = audience === 'public' && part.sourceUrl ? `\n\n<a href="${htmlEscape(part.sourceUrl)}">${htmlEscape(part.sourceName ?? 'X')} 原文</a>` : '';
     const body = htmlWithLinks(part.text, part.links);
     const rendered = `${htmlEscape(warningPrefix(part))}${isSensitiveContent(part) && body ? `<tg-spoiler>${body}</tg-spoiler>` : body}${link}`;
     const withMedia = part.media.length > 0;
@@ -171,11 +176,11 @@ export class TelegramClient implements Publisher {
     await this.call('answerCallbackQuery', { callback_query_id: callbackQueryId, ...(text ? { text } : {}) }).catch(() => undefined);
   }
 
-  async getUpdates(offset?: number): Promise<Array<{ update_id: number; message?: TelegramUpdateMessage; callback_query?: TelegramCallbackQuery }>> {
+  async getUpdates(offset?: number): Promise<Array<{ update_id: number; message?: TelegramUpdateMessage; channel_post?: TelegramChannelPost; callback_query?: TelegramCallbackQuery }>> {
     const LONG_POLL = 25;
     // HTTP timeout must exceed Telegram's long-poll window so idle polls are not aborted.
     const updates: unknown = await this.call('getUpdates', {
-      timeout: LONG_POLL, limit: 100, allowed_updates: ['message', 'callback_query'], ...(offset === undefined ? {} : { offset }),
+      timeout: LONG_POLL, limit: 100, allowed_updates: ['message', 'callback_query', 'channel_post'], ...(offset === undefined ? {} : { offset }),
     }, (LONG_POLL + 10) * 1000);
     if (!Array.isArray(updates)) throw schemaError('Telegram getUpdates', true);
     return updates;
@@ -211,6 +216,26 @@ export interface TelegramUpdateMessage {
   document?: TelegramDocument;
   reply_to_message?: { message_id: number };
 }
+export interface TelegramFile { file_id: string; file_size?: number; mime_type?: string; width?: number; height?: number; duration?: number }
+export interface TelegramChannelPost {
+  message_id: number;
+  date: number;
+  chat: { id: number | string; type: string; username?: string };
+  text?: string;
+  caption?: string;
+  entities?: TelegramEntity[];
+  caption_entities?: TelegramEntity[];
+  photo?: TelegramFile[];
+  video?: TelegramFile;
+  animation?: TelegramFile;
+  document?: TelegramFile;
+  audio?: object; voice?: object; video_note?: object; sticker?: object; poll?: object;
+  media_group_id?: string;
+  has_media_spoiler?: boolean;
+  forward_origin?: object;
+  reply_to_message?: { message_id: number };
+}
+export interface TelegramEntity { type: string; offset: number; length: number; url?: string }
 export interface TelegramCallbackQuery {
   id: string;
   from: { id: number };

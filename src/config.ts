@@ -2,14 +2,14 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import { BROWSER_CHOICES } from './platforms/browser.js';
 import { BLUESKY_SENSITIVE_LABELS, DEFAULT_BLUESKY_SENSITIVE_LABEL } from './content-warning.js';
-import type { Destination, SensitiveLabel } from './types.js';
+import { PLATFORMS, type Destination, type SensitiveLabel } from './types.js';
 
 const bool = (value: string | undefined, fallback: boolean): boolean => value === undefined ? fallback : value === 'true';
 const integer = (value: string | undefined, fallback: number, min: number, max: number): number =>
   z.number().int().min(min).max(max).parse(value === undefined ? fallback : Number(value));
 
-const DEFAULT_SHARKEY_SIGNATURE = '?[X 原文]({url})';
-const DEFAULT_ARGON_SIGNATURE = '<!-- wp:paragraph --><p><a href="{url}" target="_blank" rel="noopener">X 原文</a></p><!-- /wp:paragraph -->';
+export const DEFAULT_SHARKEY_SIGNATURE = '?[{platform} 原文]({url})';
+export const DEFAULT_ARGON_SIGNATURE = '<!-- wp:paragraph --><p><a href="{url}" target="_blank" rel="noopener">{platform} 原文</a></p><!-- /wp:paragraph -->';
 
 export interface AppConfig {
   dataDir: string;
@@ -26,7 +26,9 @@ export interface AppConfig {
   maxDownloadBytes: number;
   maxAttempts: number;
   destinations: Destination[];
-  x: { enabled: boolean; handle: string; profileDir: string; browser: string; executablePath: string; headless: boolean; maxPages: number; sessionFile: string; sandbox: boolean };
+  /** Platforms whose own posts are synced to every other destination. */
+  sources: Destination[];
+  x: { enabled: boolean; publish: boolean; publishDailyLimit: number; handle: string; profileDir: string; browser: string; executablePath: string; headless: boolean; maxPages: number; sessionFile: string; sandbox: boolean };
   media: { video: boolean; ffmpegPath: string; ffprobePath: string };
   bluesky: { enabled: boolean; identifier: string; appPassword: string; serviceUrl: string; publicUrl: string; sensitiveLabel: SensitiveLabel };
   sharkey: { enabled: boolean; baseUrl: string; token: string; userId: string; username: string; signature: string; driveFolder: string; uploadName: string };
@@ -36,9 +38,7 @@ export interface AppConfig {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const dataDir = resolve(env.DATA_DIR || 'data');
-  const destinations = z.array(z.enum(['bluesky', 'sharkey', 'telegram', 'argon'])).parse(
-    (env.DESTINATIONS || '').split(',').map(s => s.trim()).filter(Boolean),
-  );
+  const platforms = (value: string): Destination[] => [...new Set(z.array(z.enum(PLATFORMS)).parse(value.split(',').map(s => s.trim()).filter(Boolean)))];
   const config: AppConfig = {
     dataDir,
     databasePath: resolve(dataDir, 'crosspost.sqlite'),
@@ -53,9 +53,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxImageBytes: 2_000_000,
     maxDownloadBytes: integer(env.MAX_DOWNLOAD_BYTES, 20_000_000, 1_000, 100_000_000),
     maxAttempts: integer(env.MAX_ATTEMPTS, 5, 1, 20),
-    destinations: [...new Set(destinations)],
+    destinations: platforms(env.DESTINATIONS || ''),
+    sources: platforms(env.SOURCES || 'x'),
     x: {
-      enabled: bool(env.X_ENABLED, false), handle: env.X_HANDLE || '',
+      enabled: bool(env.X_ENABLED, false), publish: bool(env.X_PUBLISH, false), publishDailyLimit: integer(env.X_PUBLISH_DAILY_LIMIT, 20, 1, 100), handle: env.X_HANDLE || '',
       profileDir: resolve(env.X_PROFILE_DIR || `${dataDir}/x-profile`),
       browser: (env.X_BROWSER || 'auto').trim().toLowerCase(),
       executablePath: env.CHROMIUM_PATH || '', headless: bool(env.X_HEADLESS, true),
@@ -101,6 +102,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   if (config.destinations.includes('argon') && !config.argon.enabled) {
     throw new Error('DESTINATIONS includes argon, so ARGON_ENABLED must also be true');
+  }
+  if (config.destinations.includes('x') && !(config.x.enabled && config.x.publish)) {
+    throw new Error('DESTINATIONS includes x, so X_ENABLED and X_PUBLISH must also be true. X forbids scripting its website and may permanently suspend the account; read the X section of the README before turning this on');
+  }
+  // Unset means X alone, which stays quiet until X_ENABLED; a platform named by hand has to be readable.
+  for (const source of env.SOURCES ? config.sources : []) {
+    if (!config[source].enabled) throw new Error(`SOURCES includes ${source}, so ${source.toUpperCase()}_ENABLED must also be true`);
+  }
+  if (config.sources.includes('telegram') && !(config.telegram.pollCommands && config.telegram.publicChatId)) {
+    throw new Error('SOURCES includes telegram, so TELEGRAM_POLL_COMMANDS must be true and TELEGRAM_PUBLIC_CHAT_ID must name the channel to read');
   }
   if (config.argon.enabled) {
     let url: URL | undefined;

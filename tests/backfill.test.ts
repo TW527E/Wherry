@@ -44,7 +44,7 @@ test('backfill queues only the missing destinations, once, and records who asked
   const { runtime, synced } = setup(t);
   synced('1', 0, { telegram: 'succeeded' });
   synced('2', 10, { telegram: 'succeeded', argon: 'succeeded' });
-  assert.throws(() => runtime.engine.backfill('1', undefined), /X batch id/);
+  assert.throws(() => runtime.engine.backfill('1', undefined), /batch id of a synced post/);
   assert.throws(() => runtime.engine.backfill('x:2', undefined), /never reached: \(none\)/, 'already on every destination');
   assert.throws(() => runtime.engine.backfill('x:9', undefined), /already synced/);
   assert.throws(() => runtime.engine.backfill('x:1', ['telegram']), /never reached: argon/, 'a destination that already has it is never sent twice');

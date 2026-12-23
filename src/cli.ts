@@ -12,7 +12,7 @@ import { loginInteractive, exportSession, installSession } from './platforms/x.j
 import { parseSessionFile } from './platforms/session.js';
 import type { Destination } from './types.js';
 
-const usage = `wherry — X-first cross-posting with manual X publishing
+const usage = `wherry — keeps your posts in sync across platforms
 
 Usage:
   wherry serve                 Run the scheduler, worker and Web UI
@@ -20,16 +20,17 @@ Usage:
   wherry status                Print jobs, batches and recent events
   wherry scan                  Collect sources only (never publishes)
   wherry publish <batchId>     Enqueue downstream publication for a sealed batch
-  wherry schedule <iso> <text> Create a local scheduled post (no X write)
+  wherry schedule <iso> <text> Create a local scheduled post
   wherry backfill [batchId [dest,...]]
-                               List synced X posts a destination never got, or send one there
+                               List synced posts a destination never got, or send one there
   wherry action <verb> <id>    skip | approve | mirror | retry | reconcile | cancel | deleted | retract
   wherry doctor                Validate configuration and report capabilities
   wherry login                 Open a visible browser to log into X once (saves the session)
   wherry export-session        Export the X login to X_SESSION_FILE (default: data/x-session.json)
   wherry import-session        Install the session file at X_SESSION_FILE into this machine's X profile
 
-X publishing is always manual. This tool only reads X and can never post to it.`;
+SOURCES lists the platforms whose posts are synced, DESTINATIONS the platforms they go to.
+Nothing is posted to X unless X_PUBLISH=true and DESTINATIONS includes x; X forbids that kind of automation.`;
 
 if (existsSync('.env')) process.loadEnvFile();
 
@@ -67,7 +68,7 @@ async function main(): Promise<number> {
         if (!batch) throw new Error(`Unknown batch ${batchId}`);
         if (batch.state !== 'sealed') throw new Error(`Batch ${batchId} is ${batch.state}; only sealed batches can be published`);
         const now = new Date().toISOString();
-        for (const destination of config.destinations) runtime.store.enqueue('publish', batchId, destination, now);
+        for (const destination of runtime.engine.destinationsFor(batch)) runtime.store.enqueue('publish', batchId, destination, now);
         await runtime.worker.run();
         printStatus(runtime.store, config);
         return 0;
@@ -75,14 +76,14 @@ async function main(): Promise<number> {
       case 'schedule': {
         const dueAt = argv[1], text = argv.slice(2).join(' ');
         if (!dueAt || !text) throw new Error('schedule requires an ISO timestamp and text');
-        console.log(`scheduled batch ${runtime.engine.schedule({ text, dueAt })} for ${dueAt} (no X write is scheduled)`);
+        console.log(`scheduled batch ${runtime.engine.schedule({ text, dueAt })} for ${dueAt}`);
         return 0;
       }
       case 'backfill': {
         const [, batchId, list] = argv;
         if (!batchId) {
           const candidates = runtime.engine.backfillCandidates();
-          if (!candidates.length) console.log('every synced X post has reached all configured destinations');
+          if (!candidates.length) console.log('every synced post has reached all configured destinations');
           for (const item of candidates) console.log(`  ${item.id.padEnd(24)} ${item.rootCreatedAt} missing=${item.missing.join(',')} ${item.text.replace(/\s+/g, ' ').slice(0, 60)}`);
           return 0;
         }
@@ -146,13 +147,13 @@ function printDoctor(store: Store, config: AppConfig): void {
   catch (error) { browserStatus = `problem — ${safeError(error)}`; }
   console.log(JSON.stringify({
     mode: config.mode, paused: store.setting('paused', false), database: config.databasePath, destinations: config.destinations,
-    sources: { x: config.x.enabled, bluesky: config.bluesky.enabled, sharkey: config.sharkey.enabled },
+    sources: config.sources, reads: { x: config.x.enabled, bluesky: config.bluesky.enabled, sharkey: config.sharkey.enabled, telegram: config.sources.includes('telegram'), argon: config.sources.includes('argon') },
     xBrowser: { ...browser, status: browserStatus },
     xSession: store.setting<string>('x:session_state', config.x.enabled ? 'unknown' : 'disabled'),
     video: config.media.video ? { enabled: true, ffmpeg: toolStatus(config.media.ffmpegPath), ffprobe: toolStatus(config.media.ffprobePath) } : { enabled: false },
     telegram: { enabled: config.telegram.enabled, private: Boolean(config.telegram.privateChatId), public: Boolean(config.telegram.publicChatId) },
     argon: { enabled: config.argon.enabled, url: config.argon.baseUrl || undefined, credentials: Boolean(config.argon.username && config.argon.appPassword) },
-    xWrites: 'disabled by design (manual only)',
+    xWrites: config.destinations.includes('x') ? `on, at most ${config.x.publishDailyLimit} posts a day — X forbids scripting its website and may suspend the account` : 'off',
   }, null, 2));
 }
 

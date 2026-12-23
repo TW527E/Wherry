@@ -1,18 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import twitterText from 'twitter-text';
 import type { AppConfig } from './config.js';
 import { inWrittenOrder, MIRROR_PENDING_MS, Store } from './store.js';
-import { BLUESKY_SENSITIVE_LABELS, contentWarning, isSensitiveContent, warningPrefix } from './content-warning.js';
-import { cleanXLinks, fixupUrl, graphemes, htmlEscape, htmlWithLinks, normalizeText, similarity, splitText } from './text.js';
-import { DESTINATION_MAX_MEDIA, hashDistance, photoHash, prepareImage, sourceBytes, X_MAX_MEDIA } from './media.js';
+import { BLUESKY_SENSITIVE_LABELS, contentWarning, isSensitiveContent } from './content-warning.js';
+import { articleUrl, cleanXLinks, fixupUrl, normalizeText, plainMfm, similarity, splitText, X_WEIGHTED_LIMIT, xLength } from './text.js';
+import { FORMATS, pollText, type PostBody } from './formats.js';
+import { hashDistance, photoHash, prepareImage, sourceBytes, X_MAX_MEDIA } from './media.js';
 import { prepareVideo, MAX_VIDEO_SECONDS } from './video.js';
-import { formatXPoll, nativePollPayload, pollSnapshotSchema, xPollUrl } from './poll.js';
-import { renderXMentions, sliceRanges, validTextMentions, type MentionText } from './mentions.js';
-import { describe, QUOTE_MEDIA_MISSING } from './labels.js';
+import { nativePollPayload, pollSnapshotSchema, xPollUrl } from './poll.js';
+import { renderNativeMentions, renderXMentions, validTextMentions, type MentionText } from './mentions.js';
+import { describe, PLATFORM_NAMES, QUOTE_MEDIA_MISSING } from './labels.js';
 import { resolveBlueskyMentions } from './platforms/bluesky.js';
 import { telegramMessageLinks } from './platforms/telegram.js';
-import type { Attachment, Batch, Collector, Destination, InlineButton, Job, PartSection, PreparedMedia, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, StoredPost, TextLink, TextRange, Transport, XPostState } from './types.js';
+import { PLATFORMS, type Attachment, type Batch, type Collector, type Destination, type InlineButton, type Job, type PartSection, type PreparedMedia, type PublishPart, type Publisher, type RemoteRef, type SourcePlatform, type SourcePost, type SourceSnapshot, type StoredPost, type Transport, type XPostState } from './types.js';
 
 const mediaUrl = z.string().url().refine(value => /^https?:\/\//i.test(value), 'Media URLs must be http(s)');
 const mediaPath = z.string().refine(value => !value.split(/[\\/]/).includes('..'), 'Media paths must not traverse');
@@ -23,7 +23,7 @@ const attachmentSchema = z.object({
   animated: z.boolean().optional(), durationSeconds: z.number().positive().optional(),
 });
 export const sourcePostSchema = z.object({
-  platform: z.enum(['x', 'bluesky', 'sharkey', 'local']), id: z.string().min(1), authorId: z.string().min(1),
+  platform: z.enum([...PLATFORMS, 'local']), id: z.string().min(1), authorId: z.string().min(1),
   createdAt: z.string().datetime(), text: z.string().max(100_000), url: z.string().url().optional(),
   earlierVersions: z.array(z.string().regex(/^\d{1,25}$/)).max(20).optional(),
   mentions: z.array(z.object({ handle: z.string().regex(/^[A-Za-z0-9_]{1,15}$/), start: z.number().int().nonnegative(), end: z.number().int().positive() })).max(1000).optional(),
@@ -35,7 +35,7 @@ export const sourcePostSchema = z.object({
   attachments: z.array(attachmentSchema).max(100), metadataComplete: z.boolean(),
 }).refine(post => !post.mentions?.length || (post.platform === 'x' && validTextMentions(post.text, post.mentions)), 'Invalid source mention ranges');
 const snapshotSchema = z.object({
-  platform: z.enum(['x', 'bluesky', 'sharkey']), accountId: z.string().min(1), posts: z.array(sourcePostSchema).max(1000),
+  platform: z.enum(PLATFORMS), accountId: z.string().min(1), posts: z.array(sourcePostSchema).max(1000),
   fetchedAt: z.string().datetime(), complete: z.boolean(), watermark: z.string().datetime().optional(), warnings: z.array(z.string()),
 });
 
@@ -44,7 +44,11 @@ const SEAL_STUCK_ALERT_MS = 30 * 60_000;
 const DEADLINE_RETRY_MS = 5 * 60_000;
 // UTF-8 bytes so CJK sentences (~3 bytes/char) and Latin phrases share a comparable floor.
 const MIRROR_MATCH_MIN_TEXT_BYTES = 20;
-const X_WEIGHTED_LIMIT = 280;
+/** Telegram refuses a button whose address is longer. */
+const MAX_BUTTON_URL = 2000;
+/** Far above what one person writes; reaching it means copies are being taken for new posts. */
+const MAX_SYNCED_PER_HOUR = 30;
+const HOUR_MS = 3600_000;
 const SINGLE_PART_LIMIT = { graphemes: 300, utf8Bytes: 3000 } as const;
 const NO_VIDEO_SOURCE = 'x_video_has_no_downloadable_source';
 const CALLED_OFF = 'Batch no longer approved for publication';
@@ -53,7 +57,7 @@ const PHOTO_TIMEOUT_MS = 10_000;
 const MAX_PHOTOS_COMPARED = 60;
 export const MAX_SCHEDULED_POSTS = 25;
 
-export const exceedsXLimit = (text: string): boolean => twitterText.parseTweet(text).weightedLength > X_WEIGHTED_LIMIT;
+export const exceedsXLimit = (text: string): boolean => xLength(text) > X_WEIGHTED_LIMIT;
 const requiresSplit = (text: string): boolean => { try { return splitText(text, SINGLE_PART_LIMIT).length > 1; } catch { return true; } };
 export const holdIsApprovable = (reason: string | undefined): boolean => reason === 'long_x_post_requires_manual_review';
 const isDecided = (batch: Batch): boolean => batch.state === 'mirror' || ['owner_override', 'owner_retracted'].includes(batch.reason);
@@ -86,23 +90,6 @@ export function unsupportedReason(post: SourcePost, videoEnabled = false): strin
   if (post.platform === 'x' && exceedsXLimit(post.text) && requiresSplit(post.text)) return 'long_x_post_requires_manual_review';
   if (!post.text.trim() && !post.attachments.length && !post.pollData) return 'empty_content';
   return undefined;
-}
-
-function mediaGroups(media: PreparedMedia[], size: number): PreparedMedia[][] {
-  const groups: PreparedMedia[][] = [];
-  for (let i = 0; i < media.length; i += size) groups.push(media.slice(i, i + size));
-  return groups;
-}
-
-/** Bluesky embeds up to 10 images OR 1 video per post, preserving source order across replies. */
-function blueskyMediaGroups(media: PreparedMedia[]): PreparedMedia[][] {
-  const groups: PreparedMedia[][] = [];
-  for (const item of media) {
-    const last = groups.at(-1);
-    if (last && item.mimeType !== 'video/mp4' && last[0]!.mimeType !== 'video/mp4' && last.length < DESTINATION_MAX_MEDIA.bluesky) last.push(item);
-    else groups.push([item]);
-  }
-  return groups;
 }
 
 function compatibleMedia(a: Attachment[], b: Attachment[]): 'same' | 'possible' | 'different' {
@@ -167,8 +154,14 @@ export class Engine {
   private readonly unanswered = new Map<string, number>();
   constructor(
     readonly store: Store, readonly config: AppConfig, readonly transport: Transport,
-    private readonly xPostState: (id: string) => Promise<XPostState | undefined> = async () => undefined,
+    private readonly postState: (id: string, platform: Destination) => Promise<XPostState | undefined> = async () => undefined,
   ) {}
+
+  /** Everywhere a post goes: not back where it came from, nor where the owner already put it by hand. */
+  destinationsFor(batch: Pick<Batch, 'id' | 'platform'>): Destination[] {
+    const byHand = this.store.nativeCopyPlatforms(batch.id);
+    return this.config.destinations.filter(d => d !== batch.platform && !byHand.has(d));
+  }
 
   ingest(value: unknown, now: string = new Date().toISOString()): { added: number; baseline: boolean } {
     const snapshot = snapshotSchema.parse(value) as SourceSnapshot;
@@ -187,8 +180,9 @@ export class Engine {
       const sorted = snapshot.posts.map(post => this.withHistory(post)).sort(inWrittenOrder);
       for (const post of sorted) {
         let stored = this.store.getPost(post.platform, post.id);
+        if (stored && post.platform !== 'x') this.refreshCollecting(stored, post);
         // Kept out only because the post above it had not rendered yet; now that one is here, so it can join.
-        if (stored?.reason === 'self_reply_outside_new_batch' && post.replyToId && this.canJoin(post.replyToId)) { this.store.forget(stored); stored = undefined; }
+        if (stored?.reason === 'self_reply_outside_new_batch' && post.replyToId && this.canJoin(post.platform, post.replyToId)) { this.store.forget(stored); stored = undefined; }
         if (stored) { if (!this.relink(stored, post, now)) this.recoverVideo(stored, post); continue; }
         // A stale timeline can still show the text from before an edit already collected.
         if (post.platform === 'x' && this.store.newerVersion(post.id)) { this.store.addPost(post, 'deleted', 'x_post_edited', now); continue; }
@@ -202,7 +196,11 @@ export class Engine {
         if (Date.parse(post.createdAt) > Date.parse(snapshot.fetchedAt) + 60_000) {
           this.parkWithoutBatch(post, 'source_clock_invalid', now); added++; continue;
         }
-        if (post.platform === 'x') this.ingestX(post, now);
+        const outbound = this.store.outbound(post);
+        if (outbound === 'pending') continue;
+        if (outbound) this.store.addPost(post, outbound === 'known' ? 'ignored' : 'mirror_review', `outbound_${outbound}`, now);
+        else if (this.config.sources.includes(snapshot.platform)) this.ingestSource(post, now);
+        else if (post.platform === 'x') this.store.addPost(post, 'ignored', 'source_not_synced', now);
         else this.ingestNative(post, now);
         added++;
       }
@@ -220,8 +218,23 @@ export class Engine {
     });
   }
 
-  private canJoin(postId: string): boolean {
-    const parent = this.store.newerVersion(postId) ?? this.store.getPost('x', postId);
+  /** An edit made before a post goes out, on the platforms that keep its id. */
+  private refreshCollecting(stored: StoredPost, seen: SourcePost): void {
+    if (stored.classification !== 'collecting' || seen.text === stored.post.text || unsupportedReason(seen, this.config.media.video)) return;
+    this.store.refreshPost(stored.key, { ...stored.post, text: seen.text }, stored.reason);
+    this.noteMirror(stored.batchId!);
+  }
+
+  /** Keep this thread findable, so a copy the owner makes by hand elsewhere is recognised and not synced back. */
+  private noteMirror(batchId: string, now?: string): void {
+    const posts = this.members(batchId).map(m => m.post), root = posts[0];
+    if (!root || (root.platform === 'x' && this.config.sources.length < 2)) return;
+    const whole = { ...root, text: posts.map(p => p.text).join('\n'), attachments: posts.flatMap(p => p.attachments) };
+    if (now) this.store.addMirror(whole, now); else this.store.updateMirror(batchId, whole);
+  }
+
+  private canJoin(platform: SourcePlatform, postId: string): boolean {
+    const parent = (platform === 'x' ? this.store.newerVersion(postId) : undefined) ?? this.store.getPost(platform, postId);
     return ['open', 'review'].includes(this.store.getBatch(parent?.batchId ?? '')?.state ?? '');
   }
 
@@ -238,8 +251,6 @@ export class Engine {
   }
 
   private ingestNative(post: SourcePost, now: string): void {
-    const outbound = this.store.outbound(post.platform, post.id, cleanXLinks(post.text));
-    if (outbound) { this.store.addPost(post, outbound === 'known' ? 'ignored' : 'mirror_review', `outbound_${outbound}`, now); return; }
     if (!post.relationKnown || post.replyToId === undefined) { this.store.addPost(post, 'mirror_review', 'native_relationship_unknown', now); return; }
     if (post.replyToId !== null || post.repost || post.quoteUrl || post.visibility !== 'public') {
       this.store.addPost(post, 'ignored', 'ignored_native_non_root_or_private', now); return;
@@ -295,7 +306,7 @@ export class Engine {
     }
     const posts = batch ? this.members(batch.id).map(member => member.post) : [stored.post];
     this.store.forget(stored);
-    for (const each of posts) this.ingestX(each.id === post.id ? post : each, now);
+    for (const each of posts) this.ingestSource(each.id === post.id ? post : each, now);
     return true;
   }
 
@@ -348,6 +359,7 @@ export class Engine {
     }
     this.store.addPost(next, unsupported ? 'unsupported' : batch.state === 'review' ? 'mirror_review' : 'collecting', unsupported || (isReply ? 'initial_self_thread' : 'root'), now, id);
     this.store.event('info', `X post ${previous.post.id} was edited (now ${post.id}) before it went out; the new version takes its place`, Store.postKey('x', post.id));
+    this.noteMirror(id);
     this.store.refreshReviewNotice(id);
     if (unsupported) {
       if (batch.state === 'open' || heldFor) this.holdThread(id, this.holdReason(id) ?? unsupported);
@@ -365,7 +377,8 @@ export class Engine {
     return true;
   }
 
-  private ingestX(post: SourcePost, now: string): void {
+  private ingestSource(post: SourcePost, now: string): void {
+    const { platform } = post, name = PLATFORM_NAMES[platform] ?? platform;
     if (post.repost) { this.store.addPost(post, 'ignored', 'repost_or_non_public', now); return; }
     if (post.earlierVersions?.length) {
       if ([post.id, ...post.earlierVersions].some(id => this.store.mirrorMatchesXId(id))) {
@@ -378,21 +391,22 @@ export class Engine {
       if (this.ingestEdited(post, now)) return;
     }
     if (post.visibility !== 'public') { this.store.addPost(post, 'ignored', 'repost_or_non_public', now); return; }
-    const current = post.replyToId ? this.store.newerVersion(post.replyToId) : undefined;
+    const current = post.replyToId && platform === 'x' ? this.store.newerVersion(post.replyToId) : undefined;
     if (current) post = { ...post, replyToId: current.post.id };
     if (!post.relationKnown || post.replyToId === undefined) { this.parkWithoutBatch(post, 'reply_relationship_unknown', now); return; }
-    if (this.store.mirrorMatchesXId(post.id)) { this.store.addPost(post, 'ignored', 'manual_mirror_registered', now); return; }
+    if (platform === 'x' && this.store.mirrorMatchesXId(post.id)) { this.store.addPost(post, 'ignored', 'manual_mirror_registered', now); return; }
     if (post.replyToId === null) {
-      const id = `x:${post.id}`;
+      const id = Store.postKey(platform, post.id);
       const unsupported = unsupportedReason(post, this.config.media.video);
       const cutoff = Date.parse(post.createdAt) + this.config.threadWindowSeconds * 1000;
       this.store.addBatch({
-        id, platform: 'x', rootId: post.id, rootCreatedAt: post.createdAt,
+        id, platform, rootId: post.id, rootCreatedAt: post.createdAt,
         cutoffAt: new Date(cutoff).toISOString(),
         settleAt: new Date(Math.max(cutoff, Date.parse(now)) + this.config.settleSeconds * 1000).toISOString(),
         state: unsupported ? 'review' : 'open', reason: unsupported || 'collecting_initial_thread',
       });
       this.store.addPost(post, unsupported ? 'unsupported' : 'collecting', unsupported || 'root', now, id);
+      this.noteMirror(id, now);
       if (unsupported) this.notifyHeldBatch(id, now);
       return;
     }
@@ -401,20 +415,20 @@ export class Engine {
       else this.parkWithoutBatch(post, 'parent_author_unknown', now);
       return;
     }
-    const parent = this.store.getPost('x', post.replyToId);
+    const parent = this.store.getPost(platform, post.replyToId);
     const batch = parent?.batchId ? this.store.getBatch(parent.batchId) : undefined;
     if (!batch || !parent) {
       this.store.addPost(post, 'ignored', 'self_reply_outside_new_batch', now);
-      if (!parent) this.store.event('warn', `X self-reply ${post.id} continues ${post.replyToId}, which was never collected; not synced (raise X_MAX_PAGES or scan more often)`, Store.postKey('x', post.id));
+      if (!parent) this.store.event('warn', `${name} self-reply ${post.id} continues ${post.replyToId}, which was never collected; not synced${platform === 'x' ? ' (raise X_MAX_PAGES or scan more often)' : ''}`, Store.postKey(platform, post.id));
       return;
     }
     if (!['open', 'review'].includes(batch.state) || post.createdAt > batch.cutoffAt || post.createdAt < parent.post.createdAt) {
       this.store.addPost(post, 'ignored', 'skipped_late_self_reply', now);
       const late = Math.round((Date.parse(post.createdAt) - Date.parse(batch.cutoffAt)) / 1000);
       this.store.event('warn', late > 0
-        ? `X self-reply ${post.id} came ${late}s after its thread window closed (THREAD_WINDOW_SECONDS=${this.config.threadWindowSeconds}); not synced, and the rest of the thread will be dropped too`
-        : `X self-reply ${post.id} could not join batch ${batch.id} (state ${batch.state}); not synced`,
-        Store.postKey('x', post.id));
+        ? `${name} self-reply ${post.id} came ${late}s after its thread window closed (THREAD_WINDOW_SECONDS=${this.config.threadWindowSeconds}); not synced, and the rest of the thread will be dropped too`
+        : `${name} self-reply ${post.id} could not join batch ${batch.id} (state ${batch.state}); not synced`,
+        Store.postKey(platform, post.id));
       return;
     }
     if (this.members(batch.id).at(-1)?.post.id !== post.replyToId) {
@@ -425,6 +439,7 @@ export class Engine {
     }
     const unsupported = unsupportedReason(post, this.config.media.video);
     this.store.addPost(post, unsupported ? 'unsupported' : batch.state === 'review' ? 'mirror_review' : 'collecting', unsupported || 'initial_self_thread', now, batch.id);
+    this.noteMirror(batch.id);
     if (unsupported) { this.holdThread(batch.id, this.holdReason(batch.id) ?? unsupported); this.notifyHeldBatch(batch.id, now); }
   }
 
@@ -466,17 +481,25 @@ export class Engine {
   sealReady(now: string = new Date().toISOString(), cycleStart: string = now): number {
     if (this.store.setting('paused', false)) return 0;
     let count = 0;
+    const hourAgo = new Date(Date.parse(now) - HOUR_MS).toISOString();
+    let budget = this.config.sources.length > 1 ? MAX_SYNCED_PER_HOUR - this.store.syncedBatchesSince(hourAgo) : Infinity;
     for (const batch of this.store.openBatches()) {
       if (batch.settleAt > now) continue;
-      const sources: Array<'x' | 'bluesky' | 'sharkey'> = batch.platform === 'x' ? ['x'] : [];
-      if (this.config.destinations.includes('bluesky')) sources.push('bluesky');
-      if (this.config.destinations.includes('sharkey')) sources.push('sharkey');
+      if (budget <= 0) {
+        if (this.store.setting<string>('sync_burst_alerted_at', '') < hourAgo) {
+          this.store.setSetting('sync_burst_alerted_at', now);
+          this.store.event('error', `More than ${MAX_SYNCED_PER_HOUR} threads were synced within an hour; the rest wait. If copies are being synced back and forth, pause publishing and check`);
+        }
+        break;
+      }
+      // Its own platform decides when the thread is closed; the others only have to be seen recently enough to recognise a copy made by hand.
+      const sources = [...new Set([batch.platform as Destination, ...this.config.destinations.filter(d => d === 'bluesky' || d === 'sharkey'), ...this.config.sources])];
       const degradedStale: string[] = [];
       const blocker = sources.find(source => {
         const fresh = this.store.setting<string>(`fresh:${source}`, '');
         if (!fresh) return true;
         const stale = Date.parse(cycleStart) - Date.parse(fresh) > this.config.sourceFreshnessSeconds * 1000;
-        if (source === 'x') return stale || fresh < batch.cutoffAt;
+        if (source === batch.platform) return stale || fresh < batch.cutoffAt;
         if (!stale) return false;
         if (this.store.setting<number>(`collect_failures:${source}`, 0) >= DEGRADE_SEAL_FRESHNESS_AFTER_FAILURES) { degradedStale.push(source); return false; }
         return true;
@@ -489,41 +512,51 @@ export class Engine {
         }
         continue;
       }
-      const unconfirmed = this.store.setting<string[]>('x:unconfirmed', []);
+      const unconfirmed = this.store.setting<string[]>(`${batch.platform}:unconfirmed`, []);
       if (this.members(batch.id).some(member => unconfirmed.includes(member.key))) {
         if (Date.parse(now) - Date.parse(batch.settleAt) <= SEAL_STUCK_ALERT_MS) continue;
         this.store.transaction(() => {
           this.store.updateBatch(batch.id, 'review', 'x_post_unconfirmed');
           for (const member of this.members(batch.id)) this.store.updatePost(member.key, 'mirror_review', 'x_post_unconfirmed');
-          this.store.event(this.store.hasReviewNotice(batch.id) ? 'error' : 'warn', 'X batch held: x_post_unconfirmed', batch.id);
+          this.store.event(this.store.hasReviewNotice(batch.id) ? 'error' : 'warn', `${PLATFORM_NAMES[batch.platform]} batch held: x_post_unconfirmed`, batch.id);
           this.notifyHeldBatch(batch.id, now);
         });
         continue;
       }
       if (degradedStale.length) this.store.event('warn', `Sealing ${batch.id} with stale downstream mirror data (${degradedStale.join(', ')} unreachable); manual-mirror detection may be incomplete`, batch.id);
       const posts = this.members(batch.id).map(p => p.post);
-      const mirror = batch.platform === 'x' ? decideMirror(posts, this.store.mirrors(now), this.photoHashes) : { state: 'none', reason: 'local_schedule' } as MirrorDecision;
+      const mirror = decideMirror(posts, this.store.mirrors(now, batch.platform), this.photoHashes);
       this.store.transaction(() => {
         if (mirror.state !== 'none') {
           this.store.updateBatch(batch.id, mirror.state === 'match' ? 'mirror' : 'review', mirror.reason);
           for (const post of posts) this.store.updatePost(Store.postKey(post.platform, post.id), mirror.state === 'match' ? 'manual_mirror' : 'mirror_review', mirror.reason);
-          if (mirror.mirrorId) this.store.matchMirror(mirror.mirrorId, batch.rootId);
-          this.store.event(mirror.state === 'review' && this.store.hasReviewNotice(batch.id) ? 'error' : 'warn', `X batch held: ${mirror.reason}`, batch.id);
+          if (mirror.mirrorId) {
+            this.store.matchMirror(mirror.mirrorId, batch.rootId, batch.platform);
+            this.store.dropPendingMirror(batch.id);
+          }
+          this.store.event(mirror.state === 'review' && this.store.hasReviewNotice(batch.id) ? 'error' : 'warn', `${PLATFORM_NAMES[batch.platform]} batch held: ${mirror.reason}`, batch.id);
           if (mirror.state === 'review') this.notifyHeldBatch(batch.id, now);
         } else {
           this.store.updateBatch(batch.id, 'sealed', 'thread_closed');
           for (const post of posts) this.store.updatePost(Store.postKey(post.platform, post.id), 'ready', 'thread_closed');
-          for (const destination of this.config.destinations) this.store.enqueue('publish', batch.id, destination, now);
-          count++;
+          this.enqueueAll(batch, now);
+          count++; budget--;
         }
       });
     }
     return count;
   }
 
+  private enqueueAll(batch: Batch, now: string): void {
+    const destinations = this.destinationsFor(batch);
+    for (const destination of destinations) this.store.enqueue('publish', batch.id, destination, now);
+    // X stays by hand unless the owner turned posting there on.
+    if (batch.platform !== 'x' && !this.config.destinations.includes('x') && this.canNotifyOwner() && !this.store.nativeCopyPlatforms(batch.id).has('x')) this.store.enqueue('reminder', batch.id, 'telegram', now);
+  }
+
   async comparePhotos(now: string = new Date().toISOString()): Promise<void> {
     if (this.store.setting('paused', false)) return;
-    const wordless = this.store.openBatches().filter(b => b.platform === 'x' && b.settleAt <= now)
+    const wordless = this.store.openBatches().filter(b => b.settleAt <= now)
       .map(b => this.members(b.id).map(m => m.post))
       .filter(posts => !normalizeText(posts.map(p => p.text).join('')))
       .map(posts => posts.flatMap(p => p.attachments)).filter(m => m.length && m.every(i => i.kind === 'image'));
@@ -542,10 +575,11 @@ export class Engine {
 
   async dropVanished(snapshot: SourceSnapshot, now: string = new Date().toISOString()): Promise<number> {
     const shown = new Set(snapshot.posts.flatMap(post => [post.id, ...post.earlierVersions ?? []]));
-    const missing = this.store.collectingXPosts(now).filter(member => !shown.has(member.post.id));
+    const { platform } = snapshot;
+    const missing = this.store.collectingPosts(now, platform).filter(member => !shown.has(member.post.id));
     const answered = new Set<string>();
-    const deleted = await this.recheck(missing.slice(0, 10), this.newestLive(snapshot)?.id, now, answered, snapshot.posts);
-    this.store.setSetting('x:unconfirmed', missing.filter(member => !answered.has(member.key)).map(member => member.key));
+    const deleted = await this.recheck(missing.slice(0, 10), platform, this.newestLive(snapshot)?.id, now, answered, snapshot.posts);
+    this.store.setSetting(`${platform}:unconfirmed`, missing.filter(member => !answered.has(member.key)).map(member => member.key));
     return deleted;
   }
 
@@ -554,32 +588,42 @@ export class Engine {
   }
 
   async retractDeleted(snapshot: SourceSnapshot, now: string = new Date().toISOString()): Promise<number> {
-    const live = this.newestLive(snapshot);
-    if (live) this.store.setSetting('x:deletion_oracle', live.id);
-    return this.recheck(this.store.xPostsToRecheck(now, 5, this.unanswered), live?.id, now);
+    const live = this.newestLive(snapshot), { platform } = snapshot;
+    if (live && platform === 'x') this.store.setSetting('x:deletion_oracle', live.id);
+    return this.recheck(this.store.postsToRecheck(now, 5, this.unanswered, platform), platform, live?.id, now);
+  }
+
+  /** Posts whose Telegram copy is about to become undeletable. */
+  telegramDeadlines(now: string = new Date().toISOString()): StoredPost[] {
+    return this.config.sources.flatMap(platform => this.store.telegramPostsToRecheck(now, platform));
   }
 
   async checkTelegramDeadlines(now: string = new Date().toISOString()): Promise<number> {
     if (this.store.setting<string>('telegram_deadline_retry_at', '') > now) return 0;
-    const due = this.store.telegramPostsToRecheck(now);
-    if (!due.length) return 0;
-    const deleted = await this.recheck(due, this.store.setting<string | undefined>('x:deletion_oracle', undefined), now);
-    if (this.store.telegramPostsToRecheck(now).length) {
+    if (!this.telegramDeadlines(now).length) return 0;
+    let deleted = 0;
+    for (const platform of this.config.sources) {
+      deleted += await this.recheck(this.store.telegramPostsToRecheck(now, platform), platform, this.store.setting<string | undefined>('x:deletion_oracle', undefined), now);
+    }
+    if (this.telegramDeadlines(now).length) {
       this.store.setSetting('telegram_deadline_retry_at', new Date(Date.parse(now) + DEADLINE_RETRY_MS).toISOString());
     }
     return deleted;
   }
 
-  private async recheck(due: StoredPost[], oracleId: string | undefined, now: string, answered = new Set<string>(), incoming: SourcePost[] = []): Promise<number> {
+  private async recheck(due: StoredPost[], platform: Destination, oracleId: string | undefined, now: string, answered = new Set<string>(), incoming: SourcePost[] = []): Promise<number> {
     if (!due.length) return 0;
-    const liveState = oracleId && await this.xPostState(oracleId);
-    if (!liveState || liveState.state === 'gone') {
-      this.store.event('warn', 'X deletion check skipped: X did not confirm a post that is live on the timeline');
-      return 0;
+    // The APIs say outright that a post does not exist. X's pages do not, so a post known to be live has to read as live first.
+    if (platform === 'x') {
+      const liveState = oracleId && await this.postState(oracleId, platform);
+      if (!liveState || liveState.state === 'gone') {
+        this.store.event('warn', 'X deletion check skipped: X did not confirm a post that is live on the timeline');
+        return 0;
+      }
     }
     let deleted = 0;
     for (const member of due) {
-      const result = await this.xPostState(member.post.id);
+      const result = await this.postState(member.post.id, platform);
       if (!result) { this.unanswered.set(member.key, Date.parse(now)); continue; }
       this.unanswered.delete(member.key);
       this.store.markChecked(member.key, now);
@@ -608,7 +652,7 @@ export class Engine {
       this.store.transaction(() => {
         const destinations = this.discard(member, result.state === 'edited' ? 'x_post_edited' : 'x_post_deleted', now);
         const what = result.state === 'edited' ? `was edited (now ${result.latestId})` : 'was deleted';
-        this.store.event('info', `X post ${member.post.id} ${what}; removing its copies from ${destinations.join(', ') || 'nowhere (none delivered)'}`, member.key);
+        this.store.event('info', `${PLATFORM_NAMES[platform]} post ${member.post.id} ${what}; removing its copies from ${destinations.join(', ') || 'nowhere (none delivered)'}`, member.key);
       });
       deleted++;
     }
@@ -618,8 +662,9 @@ export class Engine {
   private discard(member: StoredPost, reason: 'x_post_edited' | 'x_post_deleted', now: string): Destination[] {
     this.store.updatePost(member.key, 'deleted', reason);
     const copies = [...member.post.earlierVersions ?? [], member.post.id].flatMap(id => this.store.deliveredCopies(id).map(copy => ({ id, destination: copy.destination })));
-    for (const { id, destination } of copies) this.store.enqueue('retract', Store.postKey('x', id), destination, now);
+    for (const { id, destination } of copies) this.store.enqueue('retract', Store.postKey(member.post.platform, id), destination, now);
     if (member.batchId && this.store.batchPosts(member.batchId).every(post => post.classification === 'deleted')) {
+      this.store.dropPendingMirror(member.batchId);
       for (const job of this.store.jobsForAggregate(member.batchId)) {
         if (job.kind === 'publish' && ['pending', 'failed', 'review'].includes(job.state)) this.store.updateJob(job.id, 'cancelled', 'x_post_deleted');
       }
@@ -660,7 +705,7 @@ export class Engine {
       for (const post of posts) this.store.addPost(post, 'ready', 'local_scheduled', now, id);
       this.store.addMirror({ ...root, text: posts.map(p => p.text).join('\n'), attachments: posts.flatMap(p => p.attachments) }, due);
       for (const destination of destinations) this.store.enqueue('publish', id, destination, now, due);
-      if (this.canNotifyOwner()) this.store.enqueue('reminder', id, 'telegram', now, due);
+      if (this.canNotifyOwner() && !this.config.destinations.includes('x')) this.store.enqueue('reminder', id, 'telegram', now, due);
     });
     return id;
   }
@@ -725,7 +770,9 @@ export class Engine {
     if (existing && existing.post.replyToId !== null) throw new Error('Please register the X thread root, not a reply');
     const batchId = existing?.batchId ?? `x:${xId}`;
     const alreadyDelivered = this.hasInFlightDelivery(this.store.jobsForAggregate(batchId));
+    const toX = this.store.jobsForAggregate(aggregateId).filter(job => job.kind === 'publish' && job.destination === 'x' && ['pending', 'failed', 'review'].includes(job.state));
     this.store.transaction(() => {
+      for (const job of toX) this.store.updateJob(job.id, 'cancelled', 'manual_mirror_registered');
       this.store.addMirror(source.post, now);
       this.store.matchMirror(`mirror:${aggregateId}`, xId);
       this.closeAsMirror(batchId);
@@ -744,7 +791,7 @@ export class Engine {
 
   action(action: 'skip' | 'mirror' | 'approve' | 'retry' | 'reconcile' | 'cancel' | 'deleted' | 'retract', id: string, now: string = new Date().toISOString()): void {
     if (!['skip', 'mirror', 'approve', 'retry', 'reconcile', 'cancel', 'deleted', 'retract'].includes(action)) throw new Error('action must be one of skip|mirror|approve|retry|reconcile|cancel|deleted|retract');
-    if (typeof id !== 'string' || !/^[A-Za-z0-9:_-]{1,128}$/.test(id)) throw new Error('id must be a plain identifier');
+    if (typeof id !== 'string' || !/^[A-Za-z0-9:_./%-]{1,512}$/.test(id)) throw new Error('id must be a plain identifier');
     if (['deleted', 'retry', 'cancel', 'reconcile'].includes(action)) {
       const job = this.store.getJob(id);
       if (action === 'deleted') {
@@ -787,7 +834,7 @@ export class Engine {
       this.store.transaction(() => {
         this.store.updateBatch(id, 'sealed', 'owner_confirmed_new_content');
         for (const member of members) this.store.updatePost(member.key, 'ready', 'owner_confirmed_new_content');
-        for (const destination of this.config.destinations) this.store.enqueue('publish', id, destination, now);
+        this.enqueueAll(batch, now);
       });
     } else {
       this.store.transaction(() => this.callOff(batch, action === 'mirror' ? 'mirror' : 'ignored', 'owner_override'));
@@ -801,8 +848,8 @@ export class Engine {
 
   backfillCandidates(limit = 200): Array<{ id: string; rootCreatedAt: string; text: string; url?: string; count: number; missing: Destination[] }> {
     const output = [];
-    for (const batch of this.store.deliveredXBatches()) {
-      const missing = this.config.destinations.filter(d => !batch.destinations.includes(d));
+    for (const batch of this.store.deliveredBatches()) {
+      const missing = this.destinationsFor(batch).filter(d => !batch.destinations.includes(d));
       if (!missing.length) continue;
       const posts = this.members(batch.id).map(m => m.post);
       output.push({ id: batch.id, rootCreatedAt: batch.rootCreatedAt, text: posts[0]?.text ?? '', url: posts[0]?.url, count: posts.length, missing });
@@ -812,10 +859,10 @@ export class Engine {
   }
 
   backfill(batchId: string, destinations: Destination[] | undefined, now: string = new Date().toISOString()): Destination[] {
-    if (typeof batchId !== 'string' || !/^x:\d{1,32}$/.test(batchId)) throw new Error('id must be an X batch id');
-    const candidate = this.store.deliveredXBatches(batchId)[0];
-    if (!candidate) throw new Error('Only X posts already synced to another platform can be backfilled');
-    const missing = this.config.destinations.filter(d => !candidate.destinations.includes(d));
+    if (typeof batchId !== 'string' || !/^[a-z]+:/.test(batchId) || batchId.startsWith('local:')) throw new Error('id must be the batch id of a synced post');
+    const candidate = this.store.deliveredBatches(batchId)[0];
+    if (!candidate) throw new Error('Only posts already synced to another platform can be backfilled');
+    const missing = this.destinationsFor(candidate).filter(d => !candidate.destinations.includes(d));
     const wanted = destinations === undefined ? missing : destinations;
     if (!Array.isArray(wanted) || !wanted.length || wanted.some(d => !missing.includes(d))) {
       throw new Error(`destinations must be a non-empty subset of the platforms this post never reached: ${missing.join(', ') || '(none)'}`);
@@ -830,8 +877,9 @@ export class Engine {
     return queued;
   }
 
-  mirrorCandidates(now: string = new Date().toISOString()): Array<{ id: string; platform: SourcePost['platform']; postId: string; text: string; createdAt: string }> {
-    return this.store.mirrors(now).filter(c => !c.expired)
+  /** Posts on other platforms that one on `platform` could be a copy of. */
+  mirrorCandidates(now: string = new Date().toISOString(), platform: SourcePlatform = 'x'): Array<{ id: string; platform: SourcePost['platform']; postId: string; text: string; createdAt: string }> {
+    return this.store.mirrors(now, platform).filter(c => !c.expired)
       .map(c => ({ id: c.id, platform: c.post.platform, postId: c.post.id, text: c.post.text, createdAt: c.post.createdAt }));
   }
 
@@ -842,15 +890,16 @@ export class Engine {
 
   confirmReviewMirror(batchId: string, replyText: string, now: string = new Date().toISOString()): { matched: number } {
     const batch = this.store.getBatch(batchId);
-    if (!batch || batch.platform !== 'x') throw new Error('Review batch not found');
+    if (!batch || batch.platform === 'local') throw new Error('Review batch not found');
     if (!['review', 'open'].includes(batch.state)) throw new Error('This batch is no longer awaiting a decision');
     const codes = [...new Set((replyText.match(/mirror:[^\s]+/gu) ?? []).map(c => c.replace(/[).,!?;、，。]+$/u, '')))]
       .filter(code => this.store.getMirror(code, now));
     if (!codes.length) return { matched: 0 };
     this.store.transaction(() => {
-      for (const code of codes) this.store.matchMirror(code, batch.rootId);
+      for (const code of codes) this.store.matchMirror(code, batch.rootId, batch.platform);
+      this.store.dropPendingMirror(batchId);
       this.closeAsMirror(batchId);
-      this.store.event('info', `X batch confirmed as manual mirror of ${codes.length} downstream post(s); reverse sync blocked`, batchId);
+      this.store.event('info', `${PLATFORM_NAMES[batch.platform]} batch confirmed as manual mirror of ${codes.length} downstream post(s); reverse sync blocked`, batchId);
     });
     return { matched: codes.length };
   }
@@ -858,27 +907,27 @@ export class Engine {
   reviewNoticeText(batch: Batch, now: string = new Date().toISOString()): string {
     const posts = this.members(batch.id).map(p => p.post);
     const root = posts[0];
-    const url = root ? fixupUrl(root.url || `https://x.com/${root.authorId}/status/${root.id}`) : undefined;
+    const url = root && this.originalUrl(root), name = PLATFORM_NAMES[batch.platform] ?? batch.platform;
     const excerpt = root ? Array.from(cleanXLinks(root.text)).slice(0, 100).join('') : '';
     const hold = this.holdReason(batch.id);
     const lines = hold ? [
-      '⚠️ 這則 X 內容不會自動同步到其他平台，需要你決定。',
+      `⚠️ 這則 ${name} 內容不會自動同步到其他平台，需要你決定。`,
       `原因：${describe(hold)}`,
-      url ? `X 原文：${url}` : `批次：${batch.id}`,
+      url ? `${name} 原文：${url}` : `批次：${batch.id}`,
       excerpt ? `摘要：${excerpt}` : '', '',
       ...(holdIsApprovable(hold)
         ? ['• 按「仍要發送到其他平台」＝這則其實可以同步（只是較長，發布時會自動分段成一串貼文）。', '• 按「略過」＝不要同步這則，之後不再提醒。']
         : ['• 這種內容（投票資料不完整、不支援的媒體格式等）無法自動同步；需要的話請自行手動貼到其他平台。', '• 按「略過」＝關閉這則提醒。']),
     ] : [
-      '🕵️ 有一則 X 內容需要你決定是否同步到其他平台。',
+      `🕵️ 有一則 ${name} 內容需要你決定是否同步到其他平台。`,
       `原因：${describe(batch.reason)}`,
-      url ? `X 原文：${url}` : `批次：${batch.id}`,
+      url ? `${name} 原文：${url}` : `批次：${batch.id}`,
       excerpt ? `摘要：${excerpt}` : '', '',
       '• 按「發送到其他平台」＝這是新內容，立刻同步到下游。',
       '• 按「略過」＝不要同步這則。',
     ];
     if (batch.cutoffAt > now) lines.push(`• 串文還在收集中（目前讀到 ${posts.length} 則）；現在就按發送的話，之後接上的自回覆不會同步。`);
-    const candidates = this.mirrorCandidates(now);
+    const candidates = this.mirrorCandidates(now, batch.platform);
     lines.push(candidates.length
       ? `• 按「這是我手動鏡像的」＝這則是你從其他平台手動搬來的；接著點選對應的下游貼文（目前有 ${candidates.length} 則候選），即可阻止反向同步。`
       : '• 按「這是我手動鏡像的」＝這則是你從其他平台手動搬來的，直接登記並阻止反向同步。');
@@ -949,143 +998,95 @@ export class Engine {
     const batch = this.store.getBatch(job.aggregateId);
     const members = job.kind === 'publish' || batch ? this.members(job.aggregateId).map(p => p.post) : [this.store.postByKey(job.aggregateId)?.post].filter((p): p is SourcePost => Boolean(p));
     if (!members.length) throw new Error('Job source not found');
+    const format = FORMATS[job.destination];
+    const written = job.kind === 'publish' ? await this.mentionPlan(job, members) : undefined;
+    const lateMs = (this.config.threadWindowSeconds + this.config.settleSeconds + 3600) * 1000;
+    const bodies: PostBody[] = [];
+    for (const [postIndex, post] of members.entries()) {
+      const unsupported = unsupportedReason(post, this.config.media.video);
+      if (unsupported && !holdIsApprovable(unsupported)) throw new Error(unsupported);
+      const poll = post.platform === 'x' ? post.pollData : undefined;
+      if (poll && format.nativePolls) {
+        if (post.attachments.length) throw new Error('A native X poll cannot be combined with media');
+        if (job.destination === 'telegram' && isSensitiveContent(post)) throw new Error('Telegram cannot hide native poll questions/options with a spoiler; sensitive polls require review');
+      }
+      const media = await this.prepareAll(post.attachments);
+      const base = written?.[post.id] ?? { text: this.plainText(post, job.destination), mentions: [] };
+      const body: PostBody = {
+        post, media, key: stepPrefix(post.id), text: base.text, written: base.text, mentions: base.mentions, links: [], sourceUrl: this.originalUrl(post),
+        ...(post.platform !== 'local' && Date.parse(now) - Date.parse(post.createdAt) > lateMs ? { backdate: post.createdAt } : {}),
+      };
+      const addLink = (label: string, url: string): void => {
+        if (body.text) body.text += '\n\n';
+        const shown = format.link(label, url);
+        if (shown.linked) body.links.push({ start: body.text.length, end: body.text.length + shown.text.length, url });
+        body.text += shown.text;
+      };
+      const quotedId = post.platform === 'x' ? post.quoteUrl?.match(/\/status\/(\d+)/)?.[1] : undefined;
+      if (quotedId && (job.destination !== 'telegram' || postIndex === 0)) body.quoted = this.ownCopy(quotedId, job.destination);
+      if (job.destination === 'argon' && post.platform === 'x') body.drawer = await this.quoteDrawer(post, body.quoted?.url);
+      if (!body.drawer && post.quoteUrl && !body.quoted) {
+        const author = post.quoteUrl.match(/^https?:\/\/[^/]+\/(\w{1,15})\/status\//)?.[1];
+        const tweet = fixupUrl(post.quoteUrl);
+        addLink(post.platform !== 'x' ? '引用貼文' : author && author !== 'i' ? `引用 ${author} 的推文` : '引用推文',
+          !tweet ? post.quoteUrl : job.destination === 'telegram' ? articleUrl(tweet) : tweet);
+      } else if (!body.drawer && body.quoted?.url && job.destination === 'argon') addLink('引用說說', body.quoted.url);
+      if (poll) body.text += `${body.text ? '\n\n' : ''}${pollText(poll, post, job.destination)}`;
+      bodies.push(body);
+    }
+    const output = format.layout(bodies, this.config);
+    if (job.kind === 'reminder') output.unshift(this.reminderNotice(members));
+    if (format.nativePolls) {
+      for (const part of output) {
+        if (!part.poll) continue;
+        const prior = this.store.getStep(job.id, part.key);
+        if (prior?.state === 'started' || (prior?.state === 'succeeded' && prior.result)) continue;
+        nativePollPayload(part.poll, job.destination as 'sharkey' | 'telegram', Date.parse(now));
+      }
+    }
+    return output;
+  }
+
+  private reminderNotice(members: SourcePost[]): PublishPart {
+    const root = members[0]!;
+    // X's own prefilled composer: the owner still reads it over and presses Post.
+    const compose = `https://x.com/intent/post?text=${encodeURIComponent(cleanXLinks(root.text))}`;
+    return {
+      key: 'notice', sourcePostId: root.id,
+      text: `🔔 你在 ${root.platform} 發了新內容。要不要也發到 X？\n下方是可直接複製的內容。請選擇：`,
+      media: [], buttons: [
+        { text: '1️⃣ 要發', data: 'rem:y' }, { text: '2️⃣ 不發', data: 'rem:n' },
+        ...(root.text.trim() && compose.length <= MAX_BUTTON_URL ? [{ text: '✍️ 開 X 發文視窗', url: compose }] : []),
+      ],
+    };
+  }
+
+  private originalUrl(post: SourcePost): string | undefined {
+    return post.platform === 'x' ? fixupUrl(post.url || `https://x.com/${post.authorId}/status/${post.id}`) : post.platform === 'local' ? undefined : post.url;
+  }
+
+  private plainText(post: SourcePost, destination: Destination): string {
+    return cleanXLinks(post.platform === 'sharkey' && destination !== 'sharkey' ? plainMfm(post.text) : post.text);
+  }
+
+  /** Mentions as each post goes out with them. Saved with the job, so a retry says the same as the parts already sent. */
+  private async mentionPlan(job: Job, members: SourcePost[]): Promise<Record<string, MentionText> | undefined> {
     const planKey = `mention-plan:${job.id}`;
     const savedPlan = this.store.setting<MentionText[] | Record<string, MentionText> | undefined>(planKey, undefined);
     // 5a0505b stored positional arrays; only reuse them when no member was deleted since.
     let bodies: Record<string, MentionText> | undefined = Array.isArray(savedPlan)
       ? (savedPlan.length === members.length ? Object.fromEntries(members.map((p, i) => [p.id, savedPlan[i]!])) : undefined)
       : savedPlan;
-    const unplanned = job.kind === 'publish' ? members.filter(p => !bodies?.[p.id] && !this.store.hasDeliveryEvidence(job.id, p.id)) : [];
-    if (unplanned.some(p => p.mentions?.length)) {
-      const mappings = this.store.mentionMappings();
-      const rendered = unplanned.map(p => renderXMentions(p, job.destination, mappings));
+    const unplanned = members.filter(p => !bodies?.[p.id] && !this.store.hasDeliveryEvidence(job.id, p.id));
+    if (unplanned.some(p => p.mentions?.length || (!['x', 'local'].includes(p.platform) && p.text.includes('@')))) {
+      const mappings = this.store.mentionMappings(), host = new URL(this.config.sharkey.baseUrl).hostname;
+      const rendered = unplanned.map(p => p.platform === 'x' ? renderXMentions(p, job.destination, mappings)
+        : renderNativeMentions(p, this.plainText(p, job.destination), job.destination, mappings, host));
       if (job.destination === 'bluesky' && this.config.mode === 'live') await resolveBlueskyMentions(rendered, this.config.bluesky.publicUrl, this.transport);
       bodies = { ...bodies, ...Object.fromEntries(unplanned.map((p, i) => [p.id, rendered[i]!])) };
       this.store.setSetting(planKey, bodies);
     }
-    const output: PublishPart[] = [];
-    const lateMs = (this.config.threadWindowSeconds + this.config.settleSeconds + 3600) * 1000;
-    const backdate = (post: SourcePost): { backdate?: string } => job.destination === 'bluesky' && post.platform === 'x' && Date.parse(now) - Date.parse(post.createdAt) > lateMs ? { backdate: post.createdAt } : {};
-    const pollDestination = job.destination === 'sharkey' || job.destination === 'telegram' ? job.destination : undefined;
-    const sections: Array<PartSection & { post: SourcePost; sourceUrl?: string }> = [];
-    if (job.kind === 'reminder') output.push({
-      key: 'notice', sourcePostId: members[0]!.id,
-      text: `🔔 你在 ${members[0]!.platform} 發了新內容。要不要也發到 X？\n下方是可直接複製的內容。請選擇：`,
-      media: [], buttons: [{ text: '1️⃣ 要發', data: 'rem:y' }, { text: '2️⃣ 不發', data: 'rem:n' }],
-    });
-    for (const [postIndex, post] of members.entries()) {
-      const unsupported = unsupportedReason(post, this.config.media.video);
-      if (unsupported && !holdIsApprovable(unsupported)) throw new Error(unsupported);
-      const poll = post.platform === 'x' ? post.pollData : undefined;
-      const sensitive = isSensitiveContent(post);
-      if (poll && pollDestination) {
-        if (post.attachments.length) throw new Error('A native X poll cannot be combined with media');
-        if (job.destination === 'telegram' && sensitive) throw new Error('Telegram cannot hide native poll questions/options with a spoiler; sensitive polls require review');
-      }
-      const media = await this.prepareAll(post.attachments);
-      const body = bodies?.[post.id] ?? { text: cleanXLinks(post.text), mentions: [] };
-      let text = body.text;
-      const mentions = body.mentions;
-      const quotedId = post.quoteUrl?.match(/\/status\/(\d+)/)?.[1];
-      const quoted = quotedId && (job.destination !== 'telegram' || postIndex === 0)
-        ? this.ownCopy(quotedId, job.destination) : undefined;
-      const links: TextLink[] = [];
-      const addLink = (label: string, url: string): void => {
-        if (text) text += '\n\n';
-        const shown = job.destination === 'sharkey' ? `[${label}](${url})` : label;
-        links.push({ start: text.length, end: text.length + shown.length, url });
-        text += shown;
-      };
-      const drawer = job.destination === 'argon' && post.platform === 'x' ? await this.quoteDrawer(post, quoted?.url) : undefined;
-      if (!drawer && post.quoteUrl && !quoted) {
-        const author = post.quoteUrl.match(/^https?:\/\/[^/]+\/(\w{1,15})\/status\//)?.[1];
-        addLink(author && author !== 'i' ? `引用 ${author} 的推文` : '引用推文', fixupUrl(post.quoteUrl) || post.quoteUrl);
-      } else if (!drawer && quoted?.url && job.destination === 'argon') addLink('引用說說', quoted.url);
-      const sourceUrl = post.platform === 'x' ? fixupUrl(post.url || `https://x.com/${post.authorId}/status/${post.id}`) : undefined;
-      if (poll) {
-        const pollText = !pollDestination ? formatXPoll(poll, xPollUrl(post)!, job.destination === 'argon' ? 'Argon 說說' : 'Bluesky')
-          : `🗳️ 此平台為獨立投票，票數不與 X 或其他平台合併。\n截止時間${poll.expiresAtEstimated ? '（依 X 倒數估算）' : ''}：${poll.expiresAt}\nX 原投票：${xPollUrl(post)!}`;
-        text += `${text ? '\n\n' : ''}${pollText}`;
-      }
-      const marking = sensitive ? { sensitive: true, cw: contentWarning(post), sensitiveLabels: post.sensitiveLabels } : {};
-      const prefix = warningPrefix(marking);
-      const key = stepPrefix(post.id);
-      if (job.destination === 'argon') {
-        sections.push({ post, text, media, sourceUrl, ...(links.length ? { links } : {}), ...(drawer ? { quote: drawer } : {}) });
-        continue;
-      }
-      if (job.destination === 'telegram') {
-        const groups = mediaGroups(media, DESTINATION_MAX_MEDIA.telegram);
-        const chunks = splitHtml(text, media.length ? 1024 : 4096,
-          (sourceUrl ? 120 : 0) + htmlEscape(prefix).length + (sensitive ? '<tg-spoiler></tg-spoiler>'.length : 0)
-            + htmlWithLinks('', links.map(l => ({ ...l, start: 0, end: 0 }))).length, [...mentions, ...links]);
-        let offset = 0;
-        for (let i = 0; i < Math.max(1, chunks.length, groups.length); i++) {
-          const chunk = chunks[i] ?? '';
-          const partLinks = sliceRanges(links, offset, offset + chunk.length);
-          offset += chunk.length;
-          output.push({
-            key: `${key}:${i}`, sourcePostId: post.id, text: chunk, media: groups[i] ?? [],
-            ...(chunk || i === 0 ? { sourceUrl } : {}), ...(partLinks.length ? { links: partLinks } : {}), ...marking, ...(quoted && i === 0 ? { quote: quoted } : {}),
-          });
-        }
-        if (poll) {
-          const question = body.text.trim();
-          output.push({
-            key: `${key}:poll`, sourcePostId: post.id,
-            text: !question ? '🗳️ X 投票' : Array.from(question).length <= 300 ? question : '🗳️ 請參閱上一則貼文的投票問題',
-            media: [], poll, sourceUrl: xPollUrl(post)!,
-          });
-        }
-      } else {
-        const signature = job.destination === 'sharkey' && sourceUrl && this.config.sharkey.signature
-          ? this.config.sharkey.signature.replaceAll('{url}', sourceUrl) : '';
-        const chunks = splitText(text, job.destination === 'bluesky'
-          ? { graphemes: 300 - graphemes(prefix).length, utf8Bytes: 3000 - Buffer.byteLength(prefix, 'utf8') }
-          : { utf16: signature ? Math.max(1, 3000 - signature.length - 2) : 3000 }, [...mentions, ...links]);
-        const groups = job.destination === 'bluesky' ? blueskyMediaGroups(media) : mediaGroups(media, DESTINATION_MAX_MEDIA.sharkey);
-        let offset = 0;
-        for (let i = 0; i < Math.max(chunks.length, groups.length); i++) {
-          const chunk = chunks[i] ?? '';
-          const rendered = signature && i === chunks.length - 1 ? `${chunk}\n\n${signature}` : chunk;
-          const partMentions = sliceRanges(mentions, offset, offset + chunk.length), partLinks = sliceRanges(links, offset, offset + chunk.length);
-          offset += chunk.length;
-          output.push({
-            key: `${key}:${i}`, sourcePostId: post.id, text: rendered, media: groups[i] ?? [], sourceUrl, ...marking,
-            ...(quoted && i === 0 ? { quote: quoted } : {}), ...backdate(post),
-            ...(partMentions.length && job.destination === 'bluesky' ? { mentions: partMentions } : {}),
-            ...(partLinks.length && job.destination === 'bluesky' ? { links: partLinks } : {}),
-            ...(poll && job.destination === 'sharkey' && i === chunks.length - 1 ? { poll } : {}),
-          });
-        }
-      }
-    }
-    if (sections.length) {
-      const root = sections[0]!;
-      const sensitive = sections.map(s => s.post).find(isSensitiveContent);
-      output.push({
-        key: `${stepPrefix(root.post.id)}:0`, sourcePostId: root.post.id,
-        text: sections.map(s => s.text).join('\n\n'), media: sections.flatMap(s => s.media),
-        sections: sections.map(({ post: _post, sourceUrl: _sourceUrl, ...section }) => section), covers: sections.map(s => s.post.id), sourceUrl: root.sourceUrl,
-        ...(sensitive ? { sensitive: true, cw: contentWarning(sensitive), sensitiveLabels: sensitive.sensitiveLabels } : {}),
-        ...(root.post.platform === 'x' ? { backdate: root.post.createdAt } : {}),
-      });
-    }
-    if (batch?.platform === 'x' && job.destination === 'bluesky') {
-      const root = members[0]!;
-      const url = fixupUrl(root.url || `https://x.com/${root.authorId}/status/${root.id}`);
-      if (!url) throw new Error('X root URL invalid');
-      output.push({ key: 'footer', sourcePostId: root.id, text: `🔗 X 原推文：${url}`, media: [], sourceUrl: url, isFooter: true, ...backdate(members.at(-1)!) });
-    }
-    if (pollDestination) {
-      for (const part of output) {
-        if (!part.poll) continue;
-        const prior = this.store.getStep(job.id, part.key);
-        if (prior?.state === 'started' || (prior?.state === 'succeeded' && prior.result)) continue;
-        nativePollPayload(part.poll, pollDestination, Date.parse(now));
-      }
-    }
-    return output;
+    return bodies;
   }
 }
 
@@ -1126,6 +1127,7 @@ export class Worker {
       if (job.kind === 'retract') { if (store.claimJob(job.id) && await this.retract(job, publisher, now)) count++; continue; }
       if (this.calledOff(job)) { store.updateJob(job.id, 'cancelled', CALLED_OFF); continue; }
       if (job.kind === 'ops' && !['open', 'review'].includes(store.getBatch(job.aggregateId)?.state ?? '')) { store.updateJob(job.id, 'cancelled', 'already_decided'); continue; }
+      if (job.destination === 'x' && this.holdForXLimit(job, now)) continue;
       if (!store.claimJob(job.id)) continue;
       let activeKey: string | undefined;
       const requeued = (): boolean => store.getJob(job.id)?.state !== 'running';
@@ -1166,7 +1168,7 @@ export class Worker {
           }
           if (prior?.state === 'started') throw Object.assign(new Error('Uncertain previous remote delivery; reconciliation required'), { uncertain: true });
           // Deleted on X while the parts before it were going out.
-          if (job.kind === 'publish' && store.getPost('x', part.sourcePostId)?.classification === 'deleted') continue;
+          if (job.kind === 'publish' && store.getPost(store.getBatch(job.aggregateId)?.platform ?? 'x', part.sourcePostId)?.classification === 'deleted') continue;
           store.beginStep(job.id, part.key, content, now);
           sent++;
           const again = store.timesSuperseded(job.id, part.key);
@@ -1197,6 +1199,7 @@ export class Worker {
         count++;
       } catch (error) {
         const value = error as { status?: number; retryAfter?: number; uncertain?: boolean };
+        this.noteXRefusal(error);
         const message = safeError(error);
         let retrying = false;
         if (value.uncertain || (activeKey && value.uncertain !== false && !value.status)) {
@@ -1215,6 +1218,25 @@ export class Worker {
     return count;
   }
 
+  /** Posting to X is automation X does not allow, so it stays rare: past the daily limit, or once X has objected, posts wait. */
+  private holdForXLimit(job: Job, now: string): boolean {
+    const { store, config } = this.engine, limit = config.x.publishDailyLimit;
+    const refusedUntil = store.setting('x:refused_until', '');
+    if (refusedUntil > now) { store.updateJob(job.id, 'pending', 'x_refused', refusedUntil); return true; }
+    if (store.deliveriesSince('x', new Date(Date.parse(now) - 24 * HOUR_MS).toISOString()) < limit) return false;
+    if (job.error !== 'x_daily_limit') store.event('error', `X: ${limit} posts went out within a day (X_PUBLISH_DAILY_LIMIT); the rest wait`, job.id);
+    store.updateJob(job.id, 'pending', 'x_daily_limit', new Date(Date.parse(now) + HOUR_MS).toISOString());
+    return true;
+  }
+
+  private noteXRefusal(error: unknown): void {
+    const { code, retryAfter } = error as { code?: string; retryAfter?: number };
+    if (code !== 'X_REFUSED') return;
+    const until = new Date(Date.parse(this.clock()) + (retryAfter ?? 0) * 1000).toISOString();
+    this.engine.store.setSetting('x:refused_until', until);
+    this.engine.store.event('error', `X refused an automatic post; nothing else is posted to X until ${until}`);
+  }
+
   private calledOff(job: Job): boolean {
     const batch = this.engine.store.getBatch(job.aggregateId);
     return job.kind === 'publish' ? batch?.state !== 'sealed' : job.kind === 'reminder' && batch !== undefined && batch.state !== 'sealed';
@@ -1222,7 +1244,7 @@ export class Worker {
 
   private async retract(job: Job, publisher: Publisher, now: string): Promise<boolean> {
     const { store } = this.engine;
-    const what = store.postByKey(job.aggregateId)?.reason === 'owner_retracted' ? 'a post you withdrew' : 'a post deleted on X';
+    const what = store.postByKey(job.aggregateId)?.reason === 'owner_retracted' ? 'a post you withdrew' : `a post deleted on ${PLATFORM_NAMES[store.postByKey(job.aggregateId)?.post.platform ?? 'x']}`;
     if (!await this.remove(job, publisher, store.deliveredCopies(sourceId(job), job.destination), what, now)) return false;
     store.updateJob(job.id, 'succeeded');
     store.event('info', `${job.destination}: removed the copies of ${what}`, job.id);
@@ -1297,18 +1319,6 @@ export function safeError(error: unknown): string {
     .replace(/\b\d{6,}:[A-Za-z0-9_-]+/g, '[bot-token]').slice(0, 350);
 }
 
-/** Splits raw text so HTML-escaped output fits without cutting an entity in half. */
-function splitHtml(text: string, escapedLimit: number, reserve = 0, protectedRanges: TextRange[] = []): string[] {
-  let budget = Math.max(1, escapedLimit - reserve);
-  for (let attempt = 0; attempt < 12; attempt++) {
-    const chunks = splitText(text, { utf16: budget }, protectedRanges);
-    if (chunks.every(chunk => htmlEscape(chunk).length <= escapedLimit - reserve)) return chunks;
-    const longest = Math.max(...chunks.map(chunk => htmlEscape(chunk).length));
-    budget = Math.max(1, Math.floor(budget * ((escapedLimit - reserve) / longest)) - 1);
-  }
-  throw new Error('Text cannot be split to fit the Telegram HTML limit without changing content');
-}
-
 export async function collectCycle(engine: Engine, collectors: Collector[], now?: string, signal?: AbortSignal): Promise<void> {
   const downstream = collectors.filter(c => c.platform !== 'x');
   const xCollectors = collectors.filter(c => c.platform === 'x');
@@ -1326,8 +1336,11 @@ export async function collectCycle(engine: Engine, collectors: Collector[], now?
       const collector = downstream[index]!;
       try {
         if (result.status === 'rejected') throw result.reason;
+        const synced = engine.config.sources.includes(collector.platform) && Boolean(collector.postState);
+        if (synced && result.value.complete) await engine.dropVanished(result.value, now);
         engine.ingest(result.value, now);
         engine.store.setSetting(`collect_failures:${collector.platform}`, 0);
+        if (synced) await engine.retractDeleted(result.value, now);
       } catch (error) { if (!signal?.aborted) recordFailure(collector.platform, error); }
     }
   }

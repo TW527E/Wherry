@@ -29,12 +29,13 @@
 **試跑與正式資料不要混用。** Preview 的 `succeeded` 表示模擬完成，不代表平台已收到；不要拿包含模擬工作的資料庫直接當成待發布清單。正式上線使用另一個 `DATA_DIR`，重新建立基準；新基準之前的內容不會自動補發。
 
 <a id="basics"></a>
-## 基本與 Web（6 個）
+## 基本與 Web（7 個）
 
 | 設定鍵 | 預設值 | 作用、格式與限制 | 如何取得／選擇 |
 |---|---|---|---|
-| `APP_MODE` | `preview` | 僅接受 `preview` 或 `live`。前者模擬發布，後者可對下游真正發布；X 永遠手動發文。 | 先以 preview 核對分類；確認帳號、目的地與資料目錄後才改 live。 |
-| `DESTINATIONS` | 空清單 | 逗號分隔 `bluesky`、`sharkey`、`telegram`、`argon`；會去除項目前後空白與重複值。不得包含 `x`。控制對外發布，不控制來源收集或 Telegram 私聊／告警。 | 只列出你要公開發布的平台。Bluesky／Sharkey 必須啟用對應來源；Telegram 要另設 public chat；`argon` 要 `ARGON_ENABLED=true`。 |
+| `APP_MODE` | `preview` | 僅接受 `preview` 或 `live`。前者模擬發布，後者真的發布；X 只有開了 `X_PUBLISH` 才會自動發文。 | 先以 preview 核對分類；確認帳號、目的地與資料目錄後才改 live。 |
+| `SOURCES` | `x` | 逗號分隔 `x`、`bluesky`、`sharkey`、`telegram`、`argon`。這些平台上你自己的新貼文會發到 `DESTINATIONS` 裡除了原平台以外的每一個。明確列出的平台都必須啟用；`telegram` 另需 `TELEGRAM_POLL_COMMANDS=true` 與 `TELEGRAM_PUBLIC_CHAT_ID`，而且只在 `live` 收得到貼文。 | 想從哪裡發文就列哪裡，見 [README 的互相同步](../README.md#any-to-any)。沒列的 Bluesky／Sharkey 仍會被讀取，但只用來提醒與辨認鏡像。 |
+| `DESTINATIONS` | 空清單 | 逗號分隔 `bluesky`、`sharkey`、`telegram`、`argon`、`x`；會去除項目前後空白與重複值。含 `x` 時必須 `X_ENABLED=true` 且 `X_PUBLISH=true`。控制對外發布，不控制來源收集或 Telegram 私聊／告警。 | 只列出你要公開發布的平台。Bluesky／Sharkey 必須啟用對應來源；Telegram 要另設 public chat；`argon` 要 `ARGON_ENABLED=true`。 |
 | `DATA_DIR` | 工作目錄下的 `data` | 私密、可寫的狀態根目錄；SQLite 固定為其中的 `crosspost.sqlite`。同一目錄只可由一個執行中的實例使用。 | 自行建立並指定；新測試可用 `./data-preview`，systemd 的位置見 [部署文件](../deploy/README.md)。自訂目錄也須自行排除版控與公開備份。 |
 | `HOST` | `127.0.0.1` | Web 監聽位址。只有字面值 `127.0.0.1`、`::1` 可不設 token；其他值（包括 `localhost`）必須搭配長度至少 32 的 `WEB_TOKEN`。 | 本機／主機部署保持 loopback。容器內若需讓轉發連接埠可達，見 [Docker](#docker)。 |
 | `PORT` | `3000` | TCP 連接埠，整數 **1–65535**。低於 1024 的埠可能需要額外系統權限，不應因此以 root 啟動。 | 選擇未使用的高位埠；反向代理與連接埠映射須一致。 |
@@ -43,12 +44,14 @@
 Web 頁面可輸入 token；目前 UI 會把它保存在該瀏覽器來源的 `localStorage`，請使用自己的受信任瀏覽器，勿在共用電腦保留。預設 loopback 且未設 token 時，寫入端點仍要求 JSON 並拒絕不符的跨來源請求；這不是完整的多使用者認證機制。正式部署優先用 SSH 通道；若使用反向代理，應在代理層對**所有路由**加上認證與 TLS。
 
 <a id="x"></a>
-## X：唯讀來源（9 個）
+## X（11 個）
 
 | 設定鍵 | 預設值 | 作用、格式與限制 | 如何取得／選擇 |
 |---|---|---|---|
 | `X_ENABLED` | `false` | 啟用自己 X 個人頁的瀏覽器讀取。開啟時必須有有效 `X_HANDLE`；login／session 匯入匯出也要求此設定。 | 先閱讀 [README 的政策風險](../README.md#x-policy)，自行決定是否啟用。 |
 | `X_HANDLE` | 空字串 | 自己的 X 帳號，不含 `@`；啟用讀取時限 **1–15 個英數字或底線**。手動鏡像登記也用它檢查連結是否屬於自己。 | 從自己的 X 個人頁取得，不是顯示名稱。即使停用讀取，若要登記手動鏡像也應填入。 |
+| `X_PUBLISH` | `false` | 允許用已登入的瀏覽器自動發文到 X；`DESTINATIONS` 也要含 `x` 才會真的發。 | **X 禁止這種自動操作，帳號可能被永久停用。** 先讀 [README 的說明](../README.md#x-policy)。 |
+| `X_PUBLISH_DAILY_LIMIT` | `20` | 任意 24 小時內自動發到 X 的則數上限，整數 **1–100**；串文每則各算一則。超過的延後，不會丟掉。 | 平常發得少就調低。 |
 | `X_BROWSER` | `auto` | `auto`、`chrome`、`chrome-beta`、`msedge`、`msedge-beta`、`chromium`、`path`；值會轉成小寫。`auto` 依序找 Chrome → Edge → Chromium，最後使用 Playwright 的 Chrome channel。 | 安裝自己平台／CPU 架構適用的瀏覽器。`playwright-core` 不會隨 `npm ci` 自動下載瀏覽器。用 `doctor` 檢視解析結果。 |
 | `CHROMIUM_PATH` | 空字串 | 瀏覽器執行檔路徑；只要非空就優先於任何 `X_BROWSER` 選擇，`X_BROWSER=path` 時必填。不是 profile 路徑。 | 從實際安裝位置取得，例如 Linux 的 `/usr/bin/chromium`。桌面 bundle 要指定內部執行檔，不是 `.app` 目錄。 |
 | `X_PROFILE_DIR` | `DATA_DIR/x-profile` | 持久化登入 profile 目錄。空字串也採此預設；不應與日常瀏覽器或其他執行中的實例共用。 | 使用專用位置，由 `login`／`import-session` 建立；限制目錄存取權。 |
@@ -96,7 +99,7 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `SHARKEY_TOKEN` | 空字串 | 實例 API 存取權杖。發文需 `write:notes`，上傳圖需 `write:drive`；若兩個帳戶識別欄位都沒填，帳戶探索還需 `read:account`。 | 由自己的實例「設定 → API／存取權杖」建立；不同版本標籤可能不同，詳見下方步驟。 |
 | `SHARKEY_USER_ID` | 空字串 | 選填的本機 user ID；有值時優先用 `users/show` 查詢。ID 是平台識別碼，不一定是數字。 | 從實例官方 API 的 `users/show` 回應 `id` 取得，不是貼文 ID。與 username 同填時必須一致。 |
 | `SHARKEY_USERNAME` | 空字串 | 本機帳號名，不含 `@` 或 `@實例網域`；未填 user ID 時用它查詢。不是顯示名稱，也不是遠端聯邦帳號。 | 從自己的實例個人頁取得；建議填它，避免僅為帳戶探索額外授予 `read:account`。 |
-| `SHARKEY_SIGNATURE` | `?[X 原文]({url})` | 附在 X 同步貼文內文底部，`{url}` 換成該則原文連結，開頭的 `?` 讓 Sharkey 不顯示預覽卡片；空字串停用。 | 自訂 MFM／Markdown，或留空不署名。 |
+| `SHARKEY_SIGNATURE` | `?[{platform} 原文]({url})` | 附在同步貼文內文底部，`{url}` 換成該則原文連結，`{platform}` 換成原平台名稱（沒寫 `{platform}` 的自訂署名只用在 X 的貼文，其他來源沿用預設），開頭的 `?` 讓 Sharkey 不顯示預覽卡片；空字串停用。 | 自訂 MFM／Markdown，或留空不署名。 |
 | `SHARKEY_DRIVE_FOLDER` | `Wherry` | 在 Drive 根目錄依名稱尋找／建立資料夾，並快取其 ID；空字串直接上傳至根目錄。 | 啟用資料夾時另需 `read:drive` 與 `write:drive`。 |
 | `SHARKEY_UPLOAD_NAME` | `Wherry_{timestamp}-{index}.{ext}` | 上傳檔名樣板；替換後只允許英數字、`_`、`.`、`-`。 | 可使用 `{timestamp}`、`{index}`、`{ext}`，同一預留位置可重複。 |
 
@@ -121,7 +124,7 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 <a id="argon"></a>
 ## Argon 說說（5 個）
 
-把 X 推文發到 WordPress [Argon 主題](https://github.com/TW527E/argon-theme)的「說說」（`shuoshuo` 文章類型），透過 WordPress 內建 REST API 與應用程式密碼。只發布、不讀取：你直接在說說發的內容不會被同步回 X 或其他平台，所以它不需要像 Bluesky／Sharkey 那樣當作來源觀察。
+把貼文發到 WordPress [Argon 主題](https://github.com/TW527E/argon-theme)的「說說」（`shuoshuo` 文章類型），透過 WordPress 內建 REST API 與應用程式密碼。預設只發布、不讀取；`SOURCES` 含 `argon` 時，才會讀取你直接在說說發的內容並同步到其他平台。
 
 | 設定鍵 | 預設值 | 作用、格式與限制 | 如何取得／選擇 |
 |---|---|---|---|
@@ -129,7 +132,7 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `ARGON_URL` | 空字串 | WordPress 網站的 HTTPS 根網址，不含 `/wp-json`、查詢字串或帳密。程式呼叫 `{ARGON_URL}/wp-json/wp/v2/…`，所以網站要開啟固定網址（permalink 不是「樸素」）。 | 填瀏覽器開網站首頁時的網址，例如 `https://blog.example.com`；裝在子目錄就帶上子目錄。 |
 | `ARGON_USERNAME` | 空字串 | 發文帳號的使用者名稱。 | 建議開一個只有「作者」角色的專用帳號：能發布自己的文章、上傳媒體、刪除自己的文章，不能改網站設定。 |
 | `ARGON_APP_PASSWORD` | 空字串 | 該帳號的應用程式密碼（WordPress 5.6+），以 HTTP Basic 驗證送出；外洩時可單獨撤銷，不影響登入密碼。 | 以該帳號登入後台 →「使用者 → 個人資料 → 應用程式密碼」，命名為 Wherry 後新增，複製顯示一次的密碼（空格可保留）。 |
-| `ARGON_SIGNATURE` | 「X 原文」段落 | 附在每則說說底部的 HTML；`{url}` 換成該推文的 `x.com` 連結（已跳脫）。空字串＝不加。 | 想要不同文字或樣式時再改；內容原樣寫入文章 HTML，不要放不信任的內容。 |
+| `ARGON_SIGNATURE` | 「X 原文」段落 | 附在每則說說底部的 HTML；`{url}` 換成原文連結（已跳脫），`{platform}` 換成原平台名稱。空字串＝不加。沒寫 `{platform}` 的自訂內容只用在 X 的貼文，其他來源沿用預設。 | 想要不同文字或樣式時再改；內容原樣寫入文章 HTML，不要放不信任的內容。 |
 
 ### 讓說說開放 REST API
 

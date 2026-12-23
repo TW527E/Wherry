@@ -9,9 +9,10 @@ import { BlueskyClient } from './platforms/bluesky.js';
 import { SharkeyClient } from './platforms/sharkey.js';
 import { ArgonClient } from './platforms/argon.js';
 import { TelegramClient, type TelegramUpdateMessage } from './platforms/telegram.js';
+import { TelegramChannel } from './platforms/telegram-source.js';
 import { deletionButtons, deletionNotice, extractXStatus, handleCallback, handleReminderReply, handleReviewReply, isOwnerPrivateMessage, TelegramNotifications } from './telegram-notifications.js';
 import { SerialWork } from './lifecycle.js';
-import { XCollector, installSession } from './platforms/x.js';
+import { XClient, installSession } from './platforms/x.js';
 import { parseSessionFile, MAX_SESSION_BYTES, type SessionFile } from './platforms/session.js';
 import { normalizeXHandle, type MentionTargets } from './mentions.js';
 import { pruneMedia, rasterFormat, saveUpload, sourceBytes } from './media.js';
@@ -26,7 +27,7 @@ class PreviewPublisher implements Publisher {
     return { id, url: `preview://${this.destination}/${encodeURIComponent(id)}` };
   }
   async retract(ref: RemoteRef): Promise<void> { this.store.event('info', `[preview] ${this.destination} delete: ${ref.id}`); }
-  editable(): boolean { return this.destination !== 'bluesky'; }
+  editable(): boolean { return this.destination !== 'bluesky' && this.destination !== 'x'; }
   async edit(ref: RemoteRef, part: { text: string }): Promise<RemoteRef> {
     this.store.event('info', `[preview] ${this.destination} edit: ${part.text.slice(0, 120)}`);
     return ref;
@@ -42,10 +43,14 @@ export function createRuntime(config = loadConfig()) {
   const transport = new SafeHttp();
   const collectors: Collector[] = [];
   const publishers = new Map<Destination, Publisher>();
-  let telegram: TelegramClient | undefined;
+  let telegram: TelegramClient | undefined, channel: TelegramChannel | undefined;
   const live = config.mode === 'live';
 
-  if (config.x.enabled) collectors.push(new XCollector(config.x, transport, { video: config.media.video, maxDownloadBytes: config.maxDownloadBytes }));
+  if (config.x.enabled) {
+    const client = new XClient(config.x, transport, { video: config.media.video, maxDownloadBytes: config.maxDownloadBytes });
+    collectors.push(client);
+    if (live && config.x.publish) publishers.set('x', client);
+  }
   if (config.bluesky.enabled && config.bluesky.identifier && config.bluesky.appPassword) {
     const client = new BlueskyClient(config.bluesky, transport);
     collectors.push(client);
@@ -59,11 +64,16 @@ export function createRuntime(config = loadConfig()) {
   if (config.telegram.enabled && config.telegram.token) {
     telegram = new TelegramClient(config.telegram, transport);
     if (live) publishers.set('telegram', telegram);
+    if (config.sources.includes('telegram')) collectors.push(channel = new TelegramChannel(config, telegram, store));
   }
-  if (live && config.argon.enabled && config.argon.username && config.argon.appPassword) publishers.set('argon', new ArgonClient(config.argon, transport));
+  if (config.argon.enabled && config.argon.username && config.argon.appPassword) {
+    const client = new ArgonClient(config.argon, transport);
+    if (config.sources.includes('argon')) collectors.push(client);
+    if (live) publishers.set('argon', client);
+  }
   if (!live) for (const destination of config.destinations) publishers.set(destination, new PreviewPublisher(destination, store));
 
-  const engine = new Engine(store, config, transport, async id => collectors.find(c => c.platform === 'x')?.postState?.(id));
+  const engine = new Engine(store, config, transport, async (id, platform) => collectors.find(c => c.platform === platform)?.postState?.(id));
   const worker = new Worker(engine, publishers);
   let releaseLock: () => void;
   try { releaseLock = store.acquireRuntimeLock(); } catch (error) { store.close(); throw error; }
@@ -101,7 +111,8 @@ export function createRuntime(config = loadConfig()) {
       for (const update of updates) {
         if (stopped) break;
         try {
-          if (update.callback_query) {
+          if (update.channel_post) channel?.receive(update.channel_post);
+          else if (update.callback_query) {
             await control.run(() => handleCallback(update.callback_query!, notifCtx));
           } else {
             const message = update.message;
@@ -130,7 +141,7 @@ export function createRuntime(config = loadConfig()) {
               await telegram.sendPlain('請於五分鐘內在下一則訊息上傳 x-session.json。安裝後會嘗試刪除檔案訊息；傳送 /help 可取消。', 'private');
             } else if (command === '/sync') {
               void once();
-              await telegram.sendPlain('已開始一次收集與佇列檢查（背景執行）；完成後結果請看 /status。X 發文仍需手動。', 'private');
+              await telegram.sendPlain('已開始一次收集與佇列檢查（背景執行）；完成後結果請看 /status。', 'private');
             } else {
               await control.run(async () => {
                 if (await handleReviewReply(message, notifCtx)) return;
@@ -147,6 +158,7 @@ export function createRuntime(config = loadConfig()) {
         }
         await notifications?.flush();
       }
+      if (!stopped) channel?.polled();
     })().catch(error => {
       if (!pollFailures++) store.event('warn', `Telegram command polling failed: ${safeError(error)}`);
     }).finally(async () => { try { await notifications?.flush(); } finally { commands = undefined; } });
@@ -161,8 +173,8 @@ export function createRuntime(config = loadConfig()) {
       timers.add(timer);
     };
     every(config.pollSeconds * 1000, once);
-    if (live && telegram && config.x.enabled) every(60_000, () => {
-      if (deadlines || stopped || !store.telegramPostsToRecheck(new Date().toISOString()).length) return Promise.resolve();
+    if (live && telegram && collectors.some(c => config.sources.includes(c.platform))) every(60_000, () => {
+      if (deadlines || stopped || !engine.telegramDeadlines().length) return Promise.resolve();
       return deadlines = heavy.run(async () => { if (!stopped && await engine.checkTelegramDeadlines()) await worker.run(); })
         .finally(() => { deadlines = undefined; });
     });
@@ -222,7 +234,7 @@ interface CommandContext { engine: Engine; telegram: TelegramClient; store: Stor
 const TELEGRAM_COMMANDS: Array<{ command: string; args?: string; description: string }> = [
   { command: 'help', description: '顯示所有指令說明' },
   { command: 'status', description: '查看目前的任務、批次與近期事件' },
-  { command: 'sync', description: '立即檢查一次（X 發文仍需手動）' },
+  { command: 'sync', description: '立即檢查一次' },
   { command: 'pending', description: '列出等待你處理的批次與其 ID' },
   { command: 'map', args: '<X_ID> [bluesky=ID sharkey=ID telegram=ID]', description: '查看或設定 ID 映射；平台=- 可清除單一平台' },
   { command: 'maps', description: '列出所有 X 到其他平台的 ID 映射' },
@@ -235,18 +247,19 @@ const TELEGRAM_COMMANDS: Array<{ command: string; args?: string; description: st
   { command: 'reconcile', args: '<jobId>', description: '對帳後重試 unknown 工作（先自行確認遠端沒有重複貼文）' },
   { command: 'cancel', args: '<jobId>', description: '放棄發不出去的工作（不再發送或重試）' },
   { command: 'deleted', args: '<jobId>', description: '確認已手動刪除失敗工作的所有 Telegram 副本' },
-  { command: 'retract', args: '<batchId>', description: '撤回已發布的貼文：刪除各平台上的副本（X 原文不動）' },
+  { command: 'retract', args: '<batchId>', description: '撤回已發布的貼文：刪除各平台上的副本（原文不動）' },
   { command: 'pause', description: '暫停發布（照常讀取，刪除副本也照常）' },
   { command: 'resume', description: '恢復發布，補送暫停期間累積的工作' },
   { command: 'session', description: '更新 X 登入：接著上傳 x-session.json（或在檔案說明打 /session）' },
 ];
 
-const helpText = (): string => [
+const helpText = ({ config }: Engine): string => [
   '📋 Wherry 指令',
   ...TELEGRAM_COMMANDS.map(c => `/${c.command}${c.args ? ` ${c.args}` : ''} — ${c.description}`),
   '',
   '💡 更新 X 登入：打 /session 再上傳 x-session.json（或直接在檔案說明打 /session）。上傳的檔案會在安裝後自動刪除。',
-  'ℹ️ X 發文一律手動；本工具只讀 X、把新貼文同步到你設定的其他平台。',
+  `ℹ️ 會同步這些平台上的新貼文：${config.sources.map(p => PLATFORM_NAMES[p]).join('、')}；發到：${config.destinations.map(p => PLATFORM_NAMES[p]).join('、') || '（未設定）'}。`,
+  config.destinations.includes('x') ? 'ℹ️ 已開啟自動發到 X。X 不允許這種自動操作，帳號可能被限制或停用。' : 'ℹ️ 不會自動發到 X；其他平台的新貼文會提醒你手動發。',
 ].join('\n');
 
 const SESSION_LABELS: Record<string, string> = { authenticated: '已登入', error: '登入失效，請重新 /session', unknown: '尚未確認', disabled: '未啟用' };
@@ -299,7 +312,7 @@ const SIMPLE_ACTIONS: Record<string, { verb: Parameters<Engine['action']>[0]; ki
   '/reconcile': { verb: 'reconcile', kick: true, reply: id => `已對帳並排入重新發送 ${id}（背景執行）。若剛才你在該平台看到已發出的貼文，請改用 /mirror 或 /skip，避免重複。` },
   '/cancel': { verb: 'cancel', reply: id => `已放棄 ${id}，不會再發送或重試。` },
   '/deleted': { verb: 'deleted', reply: id => `已記錄 ${id} 的 Telegram 副本已手動刪除，工作已完成。` },
-  '/retract': { verb: 'retract', kick: true, reply: id => `正在從各平台刪除 ${id} 的副本，結果請看 /status。X 原文不受影響。` },
+  '/retract': { verb: 'retract', kick: true, reply: id => `正在從各平台刪除 ${id} 的副本，結果請看 /status。原文不受影響。` },
 };
 
 async function handleCommand(raw: string, context: CommandContext): Promise<void> {
@@ -309,7 +322,7 @@ async function handleCommand(raw: string, context: CommandContext): Promise<void
   const id = parts[1], extra = parts.slice(2).join(' ');
   const send = (text: string) => context.telegram.sendPlain(text, 'private');
   try {
-    if (command === '/help' || command === '/start') await send(helpText());
+    if (command === '/help' || command === '/start') await send(helpText(context.engine));
     else if (command === '/status') await send(statusText(context).slice(0, 3900));
     else if (command === '/pending') {
       const held = heldBatches(context.engine);
@@ -371,14 +384,14 @@ async function handleCommand(raw: string, context: CommandContext): Promise<void
       await send(action.reply(id, context));
     } else if (command === '/pause') {
       context.engine.setPaused(true);
-      await send('⏸ 已暫停發布。照常讀取新貼文，恢復後才會送出；X 上刪掉的貼文仍會同步刪除。/resume 恢復。');
+      await send('⏸ 已暫停發布。照常讀取新貼文，恢復後才會送出；原文刪掉的貼文仍會同步刪除。/resume 恢復。');
     } else if (command === '/resume') {
       context.engine.setPaused(false);
       void context.worker.run().catch(() => undefined);
       await send('▶️ 已恢復發布，累積的工作會陸續送出。');
     } else if (command === '/mirror' || SIMPLE_ACTIONS[command]) {
       await send(`${command} 需要一個 ID。例如：${command} <id>。用 /pending 查看待處理批次。`);
-    } else await send('未知指令。\n\n' + helpText());
+    } else await send('未知指令。\n\n' + helpText(context.engine));
   } catch (error) {
     context.store.event('error', `Telegram command failed: ${safeError(error)}`);
     await send(`操作失敗：${safeError(error)}`).catch(() => undefined);
@@ -485,7 +498,7 @@ export async function createWeb(runtime: Runtime): Promise<FastifyInstance> {
   app.get('/api/status', async () => ({
     mode: runtime.config.mode,
     xSession: runtime.store.setting<string>('x:session_state', runtime.config.x.enabled ? 'unknown' : 'disabled'),
-    tokenRequired: Boolean(runtime.config.webToken), destinations: runtime.config.destinations, scanning: runtime.scanning(),
+    tokenRequired: Boolean(runtime.config.webToken), destinations: runtime.config.destinations, sources: runtime.config.sources, scanning: runtime.scanning(),
     paused: runtime.store.setting('paused', false), video: runtime.config.media.video, uploadLimit: uploadLimit(runtime.config),
     jobs: runtime.store.visibleJobs(100).map(job => ({ ...job, summary: runtime.engine.jobSummary(job) })),
     batches: runtime.store.batches(100), held: heldBatches(runtime.engine),
@@ -646,7 +659,7 @@ section{padding:1rem}button{min-height:44px}.tabs button,.seg button,button.smal
 <main id="main">
 <div class="banners">
 <div id="offline" class="banner err" role="alert" hidden><span id="offline-text" style="flex:1">連不上 Wherry。</span><button type="button" id="retry-now" class="small">現在重試</button></div>
-<div id="paused" class="banner" hidden><span style="flex:1"><b>發布已暫停</b>：照常讀取新貼文，恢復後才會送出。X 上刪掉的貼文仍會同步刪除。</span><button type="button" id="resume" class="small">恢復發布</button></div>
+<div id="paused" class="banner" hidden><span style="flex:1"><b>發布已暫停</b>：照常讀取新貼文，恢復後才會送出。原文刪掉的貼文仍會同步刪除。</span><button type="button" id="resume" class="small">恢復發布</button></div>
 <div id="preview" class="banner" hidden><span><b>預覽模式</b>：照常讀取與分類，但不會真的發布到任何平台。確認行為正確後把 <code>APP_MODE</code> 改成 <code>live</code>，並換一個新的 <code>DATA_DIR</code>；這裡顯示「已完成」的預覽工作不會補發到真實平台。</span></div>
 <form id="token-box" class="token" hidden><div><b>輸入存取權杖</b><p class="hint" style="margin:0">這台 Wherry 有設定 WEB_TOKEN。權杖只存在這個瀏覽器。</p><div class="field"><label for="token">權杖</label><input id="token" type="password" autocomplete="off" aria-describedby="token-err"></div><div id="token-err" class="note bad" role="alert" hidden></div><div class="actions"><button type="submit" class="primary">確認並連線</button></div></div></form>
 </div>
@@ -657,7 +670,7 @@ section{padding:1rem}button{min-height:44px}.tabs button,.seg button,button.smal
 <section id="sec-posts"><h2>最近讀到的貼文</h2><p class="hint">每則有沒有同步、為什麼。</p><div id="posts" class="list"><div class="empty">載入中…</div></div></section>
 </div>
 <div class="col col-side">
-<section id="sec-sched"><h2><span id="s-title">排程貼文</span><span class="spacer"></span><button type="button" id="compose-close" class="small m-only">收起</button></h2><p class="hint">只發布到其他平台；X 仍需你自己發。</p>
+<section id="sec-sched"><h2><span id="s-title">排程貼文</span><span class="spacer"></span><button type="button" id="compose-close" class="small m-only">收起</button></h2><p class="hint" id="s-hint">只發布到其他平台；X 仍需你自己發。</p>
 <form id="schedule">
 <div id="s-posts"></div>
 <div class="actions"><button type="button" id="s-add" class="small">＋ 接一則（串文）</button><span class="meta" id="s-files"></span></div>
@@ -723,7 +736,7 @@ if(verb==='mirror')return these+'標記為手動鏡像後不會同步。確定�
 if(verb==='cancel')return '確定停止'+(n>1?'這 '+n+' 個工作':'這個工作')+'，不再重試？已存在的遠端訊息會保留。';
 if(verb==='reconcile')return '請先到該平台確認這則沒有成功發出（沒有重複貼文）。確定重新發送未確認的部分？';
 if(verb==='deleted')return '確認已在 Telegram 手動刪除這則貼文的所有訊息？記錄後將結束工作，不再重試刪除。';
-if(verb==='retract')return '把這則（含整串）從已發布的平台上刪除？X 上的原文不受影響，之後也不會再同步。Telegram 只能刪除 48 小時內的訊息。';
+if(verb==='retract')return '把這則（含整串）從已發布的平台上刪除？原文不受影響，之後也不會再同步。Telegram 只能刪除 48 小時內的訊息。';
 if(verb==='unschedule')return '取消這則排程？取消後不會發布到任何平台。';
 return ''}
 // One request per id: the same validated endpoint as a single click, so a bulk run can't bypass any per-item check.
@@ -745,7 +758,7 @@ const kind=collecting?chip('收集中','info',b.state):MIRROR_REASONS.includes(b
 const approve=!b.approvable?'':btn('approve',b.id,collecting?'立即發布':b.reason==='long_x_post_requires_manual_review'?'仍要發布（自動分段）':'發布到其他平台','go');
 return '<article class="item"><div class="head">'+pick(b.id)+kind+'<span class="title">'+label(b.reason)+'</span><span class="spacer"></span><span class="meta">'+when(b.rootCreatedAt)+'</span></div>'
 +(b.text?'<p class="text">'+esc(b.text)+'</p>':'')
-+'<div class="links meta">'+[b.count>1?'<span>串文共 '+b.count+' 則</span>':'',link(b.url,'在 X 開啟'),'<span class="id">'+esc(b.id)+'</span>'].filter(Boolean).join('')+'</div>'
++'<div class="links meta">'+[b.count>1?'<span>串文共 '+b.count+' 則</span>':'',link(b.url,'開啟原文'),'<span class="id">'+esc(b.id)+'</span>'].filter(Boolean).join('')+'</div>'
 +(b.approvable?'':'<div class="note">這種內容無法自動同步；需要的話請自行貼到其他平台。</div>')
 +'<div class="actions">'+approve+btn('skip',b.id,'略過，不同步')+btn('mirror',b.id,'是我手動搬的')+'</div></article>'}
 function deadline(iso){if(!iso)return ['',''];const h=(Date.parse(iso)-Date.now())/3600000;if(h<=0)return ['已超過 48 小時，只能到 Telegram 手動刪除','bad'];return [(h<1?'剩不到 1 小時':'剩約 '+Math.floor(h)+' 小時')+'可由機器人刪除',h<6?'bad':'']}
@@ -772,7 +785,7 @@ function bfTargets(id){const b=bfItem(id);return b?b.missing.filter(d=>!bfOff.ha
 function bfRow(b){const d=bfTargets(b.id).map(x=>PLATFORM[x]||x);
 return '<article class="item"><div class="head">'+pick(b.id)+d.map(x=>chip('缺 '+x,'info')).join('')+'<span class="spacer"></span><span class="meta">'+when(b.rootCreatedAt)+'</span></div>'
 +(b.text?'<p class="text short">'+esc(b.text)+'</p>':'')
-+'<div class="actions">'+btn('backfill',b.id,'補發到 '+esc(d.join('、')),'primary')+'<span class="spacer"></span><span class="links meta">'+[b.count>1?'<span>串文共 '+b.count+' 則</span>':'',link(b.url,'在 X 開啟'),'<span class="id">'+esc(b.id)+'</span>'].filter(Boolean).join('')+'</span></div></article>'}
++'<div class="actions">'+btn('backfill',b.id,'補發到 '+esc(d.join('、')),'primary')+'<span class="spacer"></span><span class="links meta">'+[b.count>1?'<span>串文共 '+b.count+' 則</span>':'',link(b.url,'開啟原文'),'<span class="id">'+esc(b.id)+'</span>'].filter(Boolean).join('')+'</span></div></article>'}
 function upItem(b){const d=b.destinations||[];const all=d.length>1&&d.length===(status.destinations||[]).length;
 return '<div class="up"><div class="head"><b>'+esc(fmtDue(b.dueAt))+'</b><span class="meta">'+[ago(b.dueAt),all?'全部平台':d.map(x=>PLATFORM[x]||x).join('、'),b.posts&&b.posts.length>1?'串文 '+b.posts.length+' 則':'',b.images?b.images+' 個附件':''].filter(Boolean).map(esc).join(' · ')+'</span></div>'
 +(b.text?'<p class="text short">'+esc(b.text)+'</p>':'')+'<div class="actions">'+btn('edit',b.id,'編輯','small')+btn('unschedule',b.id,'取消排程','small')+'</div></div>'}
@@ -790,7 +803,7 @@ if(videoReady!==s.video){videoReady=s.video;drafts.forEach(renderMedia)}
 const sess=SESSION[s.xSession]||SESSION.unknown;const xs=$('#xsess');xs.textContent=sess[0];xs.className='pill '+sess[1];xs.hidden=false;
 const dot=$('#dot');dot.className=sess[1]==='err'?'err':live&&sess[1]==='ok'?'':'warn';dot.setAttribute('aria-label',modeText+'，'+sess[0]);
 $('#sub').textContent=[modeText,sess[0],lastOk?'更新於 '+clock(lastOk):''].filter(Boolean).join(' · ');
-if(!destReady&&s.destinations){destReady=true;$('#s-dest').innerHTML=s.destinations.map(d=>'<label><input type="checkbox" value="'+esc(d)+'" checked>'+esc(PLATFORM[d]||d)+'</label>').join('')||'<span class="meta">沒有設定任何下游平台（DESTINATIONS）。</span>';lengthHint()}
+if(!destReady&&s.destinations){destReady=true;$('#s-hint').textContent=s.destinations.includes('x')?'發布到下面勾選的平台，包括 X。':'只發布到其他平台；X 仍需你自己發。';$('#s-dest').innerHTML=s.destinations.map(d=>'<label><input type="checkbox" value="'+esc(d)+'" checked>'+esc(PLATFORM[d]||d)+'</label>').join('')||'<span class="meta">沒有設定任何下游平台（DESTINATIONS）。</span>';lengthHint()}
 const held=s.held||[];const deletions=s.deletions||[];const decisions=held.length+deletions.length;count('held-count',decisions,true);document.title=(decisions?'('+decisions+') ':'')+'Wherry';
 const later=new Set((s.scheduled||[]).map(b=>b.id));
 const jobs=(s.jobs||[]).filter(j=>!deletionChoice(j)&&!(j.state==='pending'&&later.has(j.aggregateId)));
@@ -867,7 +880,9 @@ area(d).value=value||'';renderMedia(d);renumber();return d}
 function removeDraft(d){for(const f of d.files)URL.revokeObjectURL(f.url);drafts.splice(drafts.indexOf(d),1);d.el.remove();renumber()}
 function renumber(){drafts.forEach((d,i)=>{d.el.querySelector('.num').textContent='第 '+(i+1)+' 則';area(d).setAttribute('aria-label',drafts.length>1?'第 '+(i+1)+' 則內容':'內容')});$('#s-add').hidden=drafts.length>=MAX_POSTS;lengthHint()}
 // An estimate of the publisher's split, so the owner knows a thread is coming before it is posted.
+function xWeight(value){let n=0;for(const c of value.replace(/https?:\\/\\/\\S+/g,'x'.repeat(23))){const p=c.codePointAt(0);n+=p<4352||(p>=8192&&p<8206)||(p>=8208&&p<8224)||(p>=8242&&p<8248)?1:2}return n}
 function lengthHint(){const to=dests();for(const d of drafts){const n=graphemeCount(area(d).value.trim());const notes=[];
+const w=to.includes('x')?xWeight(area(d).value.trim()):0;if(w>280)notes.push('X 會分成約 '+Math.ceil(w/265)+' 則');
 if(to.includes('bluesky')&&n>300)notes.push('Bluesky 會分成約 '+Math.ceil(n/290)+' 則串文');
 if(to.includes('sharkey')&&n>3000)notes.push('Sharkey 會分成約 '+Math.ceil(n/2900)+' 則');
 if(to.includes('telegram')&&n>4096)notes.push('Telegram 會分成約 '+Math.ceil(n/4000)+' 則');

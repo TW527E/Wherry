@@ -1,5 +1,7 @@
-export type SourcePlatform = 'x' | 'bluesky' | 'sharkey' | 'local';
-export type Destination = 'bluesky' | 'sharkey' | 'telegram' | 'argon';
+export const PLATFORMS = ['x', 'bluesky', 'sharkey', 'telegram', 'argon'] as const;
+/** Every platform can be read from and written to; `local` posts come from the scheduler. */
+export type Destination = (typeof PLATFORMS)[number];
+export type SourcePlatform = Destination | 'local';
 export type SensitiveLabel = 'porn' | 'sexual' | 'nudity' | 'graphic-media';
 export type Classification = 'baseline' | 'collecting' | 'ready' | 'manual_mirror' | 'mirror_review' | 'ignored' | 'unsupported' | 'deleted';
 export type JobState = 'pending' | 'running' | 'succeeded' | 'failed' | 'unknown' | 'review' | 'cancelled';
@@ -104,7 +106,7 @@ export interface PreparedVideo {
 }
 
 export type PreparedMedia = PreparedImage | PreparedVideo;
-export interface InlineButton { text: string; data: string }
+export interface InlineButton { text: string; data?: string; url?: string }
 
 export interface PartSection {
   text: string;
@@ -125,6 +127,8 @@ export interface PublishPart {
   sensitiveLabels?: SensitiveLabel[];
   media: PreparedMedia[];
   sourceUrl?: string;
+  /** Where the original lives, for the link back to it; X when absent. */
+  sourceName?: string;
   quote?: RemoteRef;
   backdate?: string;
   isFooter?: boolean;
@@ -160,6 +164,7 @@ export interface Publisher {
   editable?(ref: RemoteRef, part: PublishPart): boolean;
 }
 
+/** Only X gives an edited post a new id, so only X ever answers `edited`. */
 export type XPostState = { state: 'live' | 'gone' } | { state: 'edited'; latestId: string };
 
 export interface Collector {

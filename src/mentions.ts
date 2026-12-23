@@ -1,5 +1,5 @@
 import { cleanXLinks } from './text.js';
-import type { Destination, SourcePost, TextMention, TextRange } from './types.js';
+import type { Destination, SourcePlatform, SourcePost, TextMention, TextRange } from './types.js';
 
 export type MentionTargets = Partial<Record<Destination, string>>;
 export interface MentionText { text: string; mentions: TextMention[] }
@@ -57,6 +57,39 @@ export function mapMentionText(body: MentionText, transform: (text: string) => s
     cursor = mention.end;
   }
   return { text: text + transform(body.text.slice(cursor)), mentions };
+}
+
+/** How each platform writes a mention. Bluesky needs a domain, so a bare `@word` there is plain text. */
+const NATIVE_MENTIONS: Partial<Record<SourcePlatform, RegExp>> = {
+  bluesky: /(?<![\w@./])@([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/gi,
+  sharkey: /(?<![\w@./])@([A-Za-z0-9_-]+(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g,
+  telegram: /(?<![\w@./])@([A-Za-z][A-Za-z0-9_]{4,31})/g,
+  argon: /(?<![\w@./])@(\w+)/g,
+};
+
+/**
+ * The same `@name` belongs to someone else on another platform, so a mention is only kept where the owner mapped that
+ * person; anyone else is written in a form that identifies them without tagging a stranger.
+ */
+export function renderNativeMentions(post: SourcePost, text: string, destination: Destination, mappings: Map<string, MentionTargets>, sharkeyHost: string): MentionText {
+  const { platform } = post, pattern = NATIVE_MENTIONS[platform];
+  if (!pattern || platform === destination) return { text, mentions: [] };
+  const local = (handle: string): string => platform === 'sharkey' ? handle.toLowerCase().replace(`@${sharkeyHost.toLowerCase()}`, '') : handle.toLowerCase();
+  let out = '', cursor = 0;
+  const mentions: TextMention[] = [];
+  for (const match of text.matchAll(pattern)) {
+    out += text.slice(cursor, match.index);
+    cursor = match.index + match[0].length;
+    const handle = match[1]!;
+    const known = platform === 'argon' ? undefined : [...mappings].find(([, targets]) => local(targets[platform as Destination] ?? '') === local(handle));
+    const target = known && (destination === 'x' ? known[0] : known[1][destination]);
+    if (target) {
+      const start = out.length;
+      out += `@${target}`;
+      mentions.push({ handle: target, start, end: out.length });
+    } else out += platform === 'telegram' ? `t.me/${handle}` : platform === 'sharkey' && !handle.includes('@') ? `${handle}@${sharkeyHost}` : handle;
+  }
+  return { text: out + text.slice(cursor), mentions };
 }
 
 export function renderXMentions(post: SourcePost, destination: Destination, mappings: Map<string, MentionTargets>): MentionText {
