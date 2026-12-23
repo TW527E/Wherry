@@ -79,7 +79,7 @@ export async function createWeb(runtime: Runtime): Promise<FastifyInstance> {
     events: runtime.store.events(50).map(e => ({ ...e, text: readableEvent(e.message) })),
     deletions: runtime.store.telegramDeletionFailures().map(job => ({
       ...job, links: runtime.engine.telegramDeletionLinks(job), summary: runtime.engine.jobSummary(job),
-      deleteBy: runtime.store.telegramDeleteBy(job.aggregateId.slice(job.aggregateId.indexOf(':') + 1)),
+      deleteBy: runtime.store.telegramDeleteBy(job.aggregateId.slice(job.aggregateId.indexOf(':') + 1), job.aggregateId.split(':')[0]),
     })),
     scheduled: runtime.store.scheduledBatches().map(batch => {
       const posts = runtime.store.batchPosts(batch.id).map(({ post }) => ({ text: post.text, media: post.attachments.map(({ kind, alt }) => ({ kind, alt })) }));

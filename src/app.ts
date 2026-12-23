@@ -93,9 +93,10 @@ export function createRuntime(config: AppConfig) {
       pollFailures = 0;
       for (const update of updates) {
         if (stopped) break;
+        // Keep the offset unchanged if saving this one-shot update fails.
+        if (update.channel_post) channel?.receive(update.channel_post);
         try {
-          if (update.channel_post) channel?.receive(update.channel_post);
-          else if (update.callback_query) {
+          if (update.callback_query) {
             await control.run(() => handleCallback(update.callback_query!, notifCtx));
           } else {
             const message = update.message;

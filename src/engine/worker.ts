@@ -42,7 +42,7 @@ export class Worker {
         continue;
       }
       const publisher = this.publishers.get(job.destination);
-      if (!publisher) {
+      if (!publisher || (job.kind === 'publish' && !this.engine.config.destinations.includes(job.destination))) {
         store.updateJob(job.id, 'failed', `No ${job.destination} publisher is configured for this destination`);
         store.event('error', `No publisher configured for ${job.destination}`, job.id);
         continue;
@@ -50,7 +50,7 @@ export class Worker {
       if (job.kind === 'retract') { if (store.claimJob(job.id) && await this.retract(job, publisher, now)) count++; continue; }
       if (this.calledOff(job)) { store.updateJob(job.id, 'cancelled', CALLED_OFF); continue; }
       if (job.kind === 'ops' && !['open', 'review'].includes(store.getBatch(job.aggregateId)?.state ?? '')) { store.updateJob(job.id, 'cancelled', 'already_decided'); continue; }
-      if (job.destination === 'x' && this.holdForXLimit(job, now)) continue;
+      if (job.destination === 'x' && this.holdForXLimit(job, this.clock())) continue;
       if (!store.claimJob(job.id)) continue;
       let activeKey: string | undefined;
       const requeued = (): boolean => store.getJob(job.id)?.state !== 'running';
@@ -92,7 +92,9 @@ export class Worker {
           if (prior?.state === 'started') throw Object.assign(new Error('Uncertain previous remote delivery; reconciliation required'), { uncertain: true });
           // Deleted on X while the parts before it were going out.
           if (job.kind === 'publish' && store.getPost(store.getBatch(job.aggregateId)?.platform ?? 'x', part.sourcePostId)?.classification === 'deleted') continue;
-          store.beginStep(job.id, part.key, content, now);
+          const startedAt = this.clock();
+          if (sent && job.destination === 'x' && this.holdForXLimit(job, startedAt)) { interrupted = true; break; }
+          store.beginStep(job.id, part.key, content, startedAt);
           sent++;
           const again = store.timesSuperseded(job.id, part.key);
           const ref = await publisher.publish(part, {
@@ -168,7 +170,7 @@ export class Worker {
   private async retract(job: Job, publisher: Publisher, now: string): Promise<boolean> {
     const { store } = this.engine;
     const what = store.postByKey(job.aggregateId)?.reason === 'owner_retracted' ? 'a post you withdrew' : `a post deleted on ${PLATFORM_NAMES[store.postByKey(job.aggregateId)?.post.platform ?? 'x']}`;
-    if (!await this.remove(job, publisher, store.deliveredCopies(sourceId(job), job.destination), what, now)) return false;
+    if (!await this.remove(job, publisher, store.deliveredCopies(sourceId(job), job.destination, job.aggregateId.split(':')[0]), what, now)) return false;
     store.updateJob(job.id, 'succeeded');
     store.event('info', `${job.destination}: removed the copies of ${what}`, job.id);
     return true;
@@ -176,6 +178,7 @@ export class Worker {
 
   private takeEditsIn(job: Job, publisher: Publisher, parts: PublishPart[]): boolean {
     const { store } = this.engine;
+    if (!job.aggregateId.startsWith('x:')) return false;
     const steps = store.sentSteps(job.id);
     const first = steps.findIndex(step => step.outdated);
     if (first < 0) return false;
@@ -224,6 +227,7 @@ export class Worker {
   private async attempt<T>(job: Job, what: string, run: () => Promise<T>): Promise<T | undefined> {
     const { store } = this.engine;
     try { return await run(); } catch (error) {
+      this.noteXRefusal(error);
       if (store.getJob(job.id)?.state !== 'running') { this.holdOff(job, (error as { retryAfter?: number }).retryAfter); return undefined; }
       const value = error as { status?: number; retryAfter?: number };
       const retrying = (value.status === undefined || isTransient(error)) && job.attempts + 1 < this.engine.config.maxAttempts;

@@ -30,7 +30,7 @@ interface FakeX {
   tamper?: string;
   answer: (operation: string, variables: Record<string, any>) => { status?: number; body?: unknown; drop?: boolean };
   posts: Set<string>;
-  badUpload?: boolean;
+  badUpload?: boolean | 429;
   /** Which visit to a post's page, counted from 1, never gets to show the post. */
   blank?: number;
   visits: number;
@@ -97,7 +97,7 @@ const reset = (overrides: Partial<FakeX> = {}): void => {
 async function serve(route: Route): Promise<void> {
   const request = route.request(), url = new URL(request.url());
   const json = (body: unknown, code = 200) => route.fulfill({ status: code, contentType: 'application/json', headers: { 'access-control-allow-origin': 'https://x.com' }, body: JSON.stringify(body) });
-  if (url.hostname === 'upload.x.com') return x.badUpload ? json({}, 400) : json({ media_id_string: '555' }, url.search.includes('INIT') ? 202 : 201);
+  if (url.hostname === 'upload.x.com') return x.badUpload ? json({}, x.badUpload === 429 ? 429 : 400) : json({ media_id_string: '555' }, url.search.includes('INIT') ? 202 : 201);
   const operation = url.pathname.match(/\/graphql\/\w+\/(\w+)$/)?.[1];
   if (operation === 'TweetDetail') return json(detail(x, new URL(request.headers().referer ?? request.frame().url()).pathname.split('/').pop() || new URL(request.frame().url()).pathname.split('/').pop()!));
   if (request.method() === 'POST' && operation && ['CreateTweet', 'DeleteTweet'].includes(operation)) {
@@ -144,6 +144,7 @@ test('a thread continues under the post before it, with its pictures', { skip },
 test('a post that differs from what was asked for never leaves the browser', { skip }, async () => {
   for (const [tamper, reason, overrides] of [
     ["v.tweet_text = 'something else';", /not the text to post/, {}],
+    ["v.tweet_text = v.tweet_text.replace('line two', 'linetwo');", /not the text to post/, {}],
     ['v.media.media_entities = [];', /0 of 1 files/, { media: [image] }],
     ["v.reply = { in_reply_to_tweet_id: '1' };", /reply to another post/, {}],
   ] as const) {
@@ -175,6 +176,9 @@ test('X saying no is certain, X saying nothing is not', { skip }, async () => {
   reset({ answer: () => ({ body: { errors: [{ code: 226, message: 'This request looks like it might be automated.' }], data: {} } }) });
   const refused = await attempt();
   assert.deepEqual([refused.code, refused.uncertain, refused.retryAfter], ['X_REFUSED', false, 86400]);
+  reset({ badUpload: 429 });
+  const upload = await attempt({ media: [image] });
+  assert.deepEqual([upload.code, upload.retryAfter, x.writes.length], ['X_REFUSED', 86400, 0]);
   reset({ answer: () => ({ status: 403, body: { errors: [{ code: 187, message: 'Status is a duplicate.' }] } }) });
   const duplicate = await attempt();
   assert.deepEqual([duplicate.code, duplicate.uncertain, duplicate.transient], ['X_187', false, false]);

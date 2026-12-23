@@ -233,3 +233,126 @@ test('long text is split the way X counts, and markup from Sharkey is dropped', 
   }
   assert.equal(plainMfm('**bold** $[x2 big] ?[label](https://example.com/a) <small>s</small>'), 'bold big label https://example.com/a s');
 });
+
+test('each X thread part uses a daily slot and resumes from the previous receipt', async t => {
+  const w = world(t, { X_PUBLISH_DAILY_LIMIT: '1' });
+  await w.cycle(0);
+  w.when(10);
+  const root = w.post('sharkey', 'first message');
+  w.post('sharkey', 'a reply', { replyToId: root.id, replyToAuthorId: 'me' });
+  await w.cycle(60);
+  await w.cycle(120);
+  assert.deepEqual(w.to('x').map(item => item.part.text), ['first message']);
+  await w.cycle(26 * 3600);
+  assert.deepEqual(w.to('x').map(item => item.part.text), ['first message', 'a reply']);
+  assert.equal(w.to('x')[1]!.parent, w.shown.get('x')![0]!.id);
+});
+
+test('removing X from destinations also stops an old queued post', async t => {
+  const w = world(t);
+  w.engine.schedule({ text: 'do not send', destinations: ['x', 'telegram'], dueAt: at(120) }, at(0));
+  w.config.destinations = ['sharkey'];
+  await w.cycle(120);
+  assert.equal(w.to('x').length, 0);
+  assert.equal(w.to('telegram').length, 0);
+  assert.equal(w.store.jobs()[0]!.state, 'failed');
+});
+
+test('a Telegram copy collected during delivery waits for its receipt, including when the source was scheduled', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.engine.schedule({ text: 'scheduled elsewhere', destinations: ['telegram'], dueAt: at(60) }, at(0));
+  w.onDelivery(async () => { await w.scan(); });
+  await w.cycle(60);
+  const copy = w.shown.get('telegram')![0]!;
+  assert.equal(w.store.getPost('telegram', copy.id), undefined);
+  await w.cycle(120);
+  assert.equal(w.store.getPost('telegram', copy.id)?.reason, 'outbound_known');
+});
+
+test('a manual copy cancels an automatic delivery still waiting for a free X slot', async t => {
+  const w = world(t, { X_PUBLISH_DAILY_LIMIT: '1' });
+  await w.cycle(0);
+  w.when(10);
+  w.post('bluesky', 'a long story about strawberries');
+  const text = 'the second post about electric trains';
+  w.post('bluesky', text);
+  await w.cycle(60);
+  await w.cycle(120);
+  assert.equal(w.to('x').length, 1);
+  w.when(130);
+  w.post('x', text);
+  await w.cycle(180);
+  await w.cycle(240);
+  await w.cycle(26 * 3600);
+  assert.equal(w.to('x').length, 1);
+});
+
+test('a source made private before sealing never sends its earlier public version', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  const post = w.post('sharkey', 'shortly to be hidden');
+  await w.cycle(60);
+  post.visibility = 'restricted';
+  await w.cycle(120);
+  assert.equal(w.sent.length, 0);
+  assert.throws(() => w.engine.action('approve', 'sharkey:' + post.id), /private/);
+});
+
+test('an edit before sealing also refreshes content warnings, even with unchanged text', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  const post = w.post('sharkey', 'spoiler for the last episode');
+  await w.cycle(60);
+  post.cw = 'spoiler';
+  await w.cycle(120);
+  assert.equal(w.to('telegram')[0]!.part.cw, 'spoiler');
+});
+
+test('late X edit history ties a new id back to a delivery receipt', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  w.post('sharkey', 'an original to be sent to X');
+  await w.cycle(60);
+  await w.cycle(120);
+  const copy = w.shown.get('x')!.pop()!;
+  w.when(130);
+  const updated = w.post('x', 'rewritten by the owner on X');
+  await w.cycle(180);
+  updated.earlierVersions = [copy.id];
+  await w.cycle(240);
+  assert.equal(w.store.jobs(100).filter(j => j.aggregateId === 'x:' + updated.id && j.kind === 'publish').length, 0);
+});
+
+test('withdrawal cannot delete another source with the same external id', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  w.post('x', 'fresh water and flowers', { id: '772' });
+  w.post('sharkey', 'planes and mountain ranges', { id: '772' });
+  await w.cycle(60);
+  await w.cycle(120);
+  assert.equal(w.to('telegram').length, 2);
+  w.engine.action('retract', 'x:772', at(130));
+  await w.cycle(180);
+  assert.equal(w.shown.get('telegram')!.length, 1);
+  assert.equal(w.shown.get('telegram')![0]!.text, 'planes and mountain ranges');
+});
+
+test('an X refusal while deleting a copy also stops new X posts', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  const post = w.post('sharkey', 'first post to send to X');
+  await w.cycle(60);
+  await w.cycle(120);
+  w.worker.publishers.get('x')!.retract = async () => { throw new PlatformError('refused', { code: 'X_REFUSED', transient: true, retryAfter: 86400 }); };
+  w.engine.action('retract', 'sharkey:' + post.id, at(130));
+  w.engine.schedule({ text: 'next post', destinations: ['x'], dueAt: at(150) }, at(130));
+  await w.cycle(180);
+  assert.equal(w.to('x').length, 1);
+  assert.ok(w.store.jobs().some(job => job.error === 'x_refused'));
+});

@@ -92,7 +92,7 @@ export class Deletions {
         continue;
       }
       // The new version may still be on its way (paused, retrying): until it is out, the old copy is the only one.
-      const standing = this.store.deliveredCopies(member.post.id).map(copy => copy.destination);
+      const standing = this.store.deliveredCopies(member.post.id, undefined, member.post.platform).map(copy => copy.destination);
       if (own === 'sealed' && this.store.jobsForAggregate(latest!.batchId!).some(job => job.kind === 'publish' && standing.includes(job.destination) && !['succeeded', 'cancelled'].includes(job.state))) continue;
       this.store.transaction(() => {
         const destinations = this.batches.discard(member, result.state === 'edited' ? 'x_post_edited' : 'x_post_deleted', now);

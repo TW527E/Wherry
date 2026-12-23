@@ -19,7 +19,7 @@ export class Owner {
       if (action === 'deleted') {
         if (!job || job.kind !== 'retract' || job.destination !== 'telegram' || !['failed', 'review', 'unknown'].includes(job.state)) throw new Error('Only failed Telegram deletions can be confirmed as manually deleted');
         this.store.transaction(() => {
-          for (const copy of this.store.deliveredCopies(sourceId(job), 'telegram')) this.store.retractStep(copy.jobId, copy.key);
+          for (const copy of this.store.deliveredCopies(sourceId(job), 'telegram', job.aggregateId.split(':')[0])) this.store.retractStep(copy.jobId, copy.key);
           this.store.updateJob(id, 'succeeded', 'owner_manually_deleted');
           this.store.event('info', 'Owner confirmed the Telegram copies were manually deleted', id);
         });
@@ -66,7 +66,7 @@ export class Owner {
 
   private withdraw(batch: Batch, now: string): void {
     const members = this.store.batchPosts(batch.id).filter(m => m.classification !== 'deleted' || m.reason === 'x_edit_replaced');
-    const destinations = new Map(members.map(m => [m, [...new Set(this.store.deliveredCopies(m.post.id).map(c => c.destination))]]));
+    const destinations = new Map(members.map(m => [m, [...new Set(this.store.deliveredCopies(m.post.id, undefined, m.post.platform).map(c => c.destination))]]));
     const jobs = this.store.jobsForAggregate(batch.id).filter(j => j.kind !== 'retract');
     if (![...destinations.values()].flat().length && !jobs.some(j => j.kind === 'publish' && j.state === 'running')) throw new Error('Nothing of this batch is published, so there is nothing to withdraw');
     this.store.transaction(() => {
@@ -100,9 +100,7 @@ export class Owner {
     if (existing && existing.post.replyToId !== null) throw new Error('Please register the X thread root, not a reply');
     const batchId = existing?.batchId ?? `x:${xId}`;
     const alreadyDelivered = this.batches.hasInFlightDelivery(this.store.jobsForAggregate(batchId));
-    const toX = this.store.jobsForAggregate(aggregateId).filter(job => job.kind === 'publish' && job.destination === 'x' && ['pending', 'failed', 'review'].includes(job.state));
     this.store.transaction(() => {
-      for (const job of toX) this.store.updateJob(job.id, 'cancelled', 'manual_mirror_registered');
       this.store.addMirror(source.post, now);
       this.store.matchMirror(`mirror:${aggregateId}`, xId);
       this.batches.closeAsMirror(batchId);
@@ -177,6 +175,6 @@ export class Owner {
 
   telegramDeletionLinks(job: Job): string[] {
     if (job.kind !== 'retract' || job.destination !== 'telegram') return [];
-    return [...new Set(this.store.deliveredCopies(sourceId(job), 'telegram').flatMap(copy => telegramMessageLinks(copy.ref)))];
+    return [...new Set(this.store.deliveredCopies(sourceId(job), 'telegram', job.aggregateId.split(':')[0]).flatMap(copy => telegramMessageLinks(copy.ref)))];
   }
 }

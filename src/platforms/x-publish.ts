@@ -43,7 +43,7 @@ const operationOf = (value: string): string | undefined => {
   try { return new URL(value).pathname.match(/\/graphql\/[^/]+\/(\w+)$/)?.[1]; } catch { return undefined; }
 };
 const isUpload = (url: URL): boolean => /\/media\/(?:upload|metadata)\b/.test(url.pathname);
-const squash = (text: string): string => text.normalize('NFC').replace(/\s+/gu, '');
+const squash = (text: string): string => text.normalize('NFC').trimEnd();
 const failure = (message: string, options: ConstructorParameters<typeof PlatformError>[1] = {}): PlatformError => new PlatformError(`X: ${message}`, options);
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 200);
 
@@ -205,7 +205,8 @@ function uploads(page: Page, files: number): Promise<void> {
     page.on('response', response => {
       const url = new URL(response.url());
       if (response.request().method() !== 'POST' || !isUpload(url)) return;
-      if (response.status() >= 400) reject(new Error(`X did not take a file (HTTP ${response.status()})`));
+      if (response.status() === 429) reject(refusal('the upload', 429, undefined));
+      else if (response.status() >= 400) reject(new Error(`X did not take a file (HTTP ${response.status()})`));
       else if (url.searchParams.get('command') === 'FINALIZE' && ++done === files) resolve();
     });
   });

@@ -26,7 +26,7 @@ export class Intake {
       const sorted = snapshot.posts.map(post => this.withHistory(post)).sort(inWrittenOrder);
       for (const post of sorted) {
         let stored = this.store.getPost(post.platform, post.id);
-        if (stored && post.platform !== 'x') this.refreshCollecting(stored, post);
+        if (stored && post.platform !== 'x') this.refreshCollecting(stored, post, now);
         // Kept out only because the post above it had not rendered yet; now that one is here, so it can join.
         if (stored?.reason === 'self_reply_outside_new_batch' && post.replyToId && this.canJoin(post.platform, post.replyToId)) { this.store.forget(stored); stored = undefined; }
         if (stored) { if (!this.relink(stored, post, now)) this.recoverVideo(stored, post); continue; }
@@ -207,10 +207,17 @@ export class Intake {
   }
 
   /** An edit made before a post goes out, on the platforms that keep its id. */
-  private refreshCollecting(stored: StoredPost, seen: SourcePost): void {
-    if (stored.classification !== 'collecting' || seen.text === stored.post.text || unsupportedReason(seen, this.config.media.video)) return;
-    this.store.refreshPost(stored.key, { ...stored.post, text: seen.text }, stored.reason);
-    this.batches.noteMirror(stored.batchId!);
+  private refreshCollecting(stored: StoredPost, seen: SourcePost, now: string): void {
+    if (!stored.batchId || !['collecting', 'mirror_review'].includes(stored.classification) || JSON.stringify(seen) === JSON.stringify(stored.post)) return;
+    if (seen.repost) return;
+    const hold = unsupportedReason(seen, this.config.media.video);
+    this.store.refreshPost(stored.key, seen, hold ?? stored.reason);
+    if (hold) {
+      this.batches.holdThread(stored.batchId, hold);
+      this.batches.notifyHeldBatch(stored.batchId, now);
+    }
+    if (seen.visibility !== 'public') this.store.dropPendingMirror(stored.batchId);
+    else this.batches.noteMirror(stored.batchId);
   }
 
   private canJoin(platform: SourcePlatform, postId: string): boolean {
@@ -255,6 +262,12 @@ export class Intake {
     if (seen.platform !== 'x' || stored.classification === 'deleted' || (seen.earlierVersions ?? []).every(id => stored.post.earlierVersions?.includes(id))) return false;
     const post = this.withHistory({ ...stored.post, earlierVersions: [...stored.post.earlierVersions ?? [], ...seen.earlierVersions ?? []] });
     const batch = stored.batchId ? this.store.getBatch(stored.batchId) : undefined;
+    if (batch && this.batches.unsent(batch) && this.store.outbound(post) === 'known') {
+      this.store.refreshPost(stored.key, post, 'outbound_known');
+      this.store.dropPendingMirror(batch.id);
+      this.batches.callOff(batch, 'ignored', 'outbound_known');
+      return true;
+    }
     const mirrored = [post.id, ...post.earlierVersions!].some(id => this.store.mirrorMatchesXId(id));
     const decided = post.earlierVersions!.map(id => this.store.getBatch(this.store.getPost('x', id)?.batchId ?? '')).find(each => each && isDecided(each));
     if ((mirrored || decided) && batch && this.batches.unsent(batch)) {

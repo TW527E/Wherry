@@ -107,3 +107,17 @@ test('the running service receives channel posts along with commands', async t =
   const { posts } = await runtime.collectors.find(c => c.platform === 'telegram')!.collect();
   assert.deepEqual(posts.map(p => p.text), ['hello from the channel']);
 });
+
+test('a channel update is not acknowledged if the inbox write fails', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'wherry-channel-run-'));
+  const runtime = createRuntime(loadConfig({ ...env, DATA_DIR: directory }));
+  t.after(async () => { await runtime.stop(); rmSync(directory, { recursive: true, force: true }); });
+  runtime.telegram!.setMyCommands = async () => {};
+  runtime.telegram!.sendPlain = async () => ({ id: 'test' });
+  runtime.telegram!.getUpdates = async () => [{ update_id: 42, channel_post: { message_id: 5, date: 1, chat: { id: Number(CHANNEL), type: 'channel' }, text: 'keep me' } }];
+  runtime.store.db.exec("CREATE TRIGGER full BEFORE INSERT ON settings WHEN NEW.key='telegram:inbox' BEGIN SELECT RAISE(ABORT,'out of space'); END;");
+  runtime.start();
+  for (let i = 0; i < 50 && !runtime.store.events().some(e => e.message.includes('out of space')); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(runtime.store.events().some(e => e.message.includes('out of space')));
+  assert.equal(runtime.store.setting('telegram:update_offset', 0), 0);
+});

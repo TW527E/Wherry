@@ -135,7 +135,7 @@ export class Store {
     // Final check from hour 47 before Telegram's 48-hour bot deletion window closes.
     return this.all(`SELECT p.* FROM steps s JOIN jobs j ON j.id=s.job_id
       JOIN posts p ON p.platform=? AND p.external_id=json_extract(s.content,'$.sourcePostId')
-      WHERE p.classification='ready' AND j.kind='publish' AND j.destination='telegram'
+      WHERE p.classification='ready' AND j.kind='publish' AND j.destination='telegram' AND j.aggregate_id GLOB p.platform||':*'
       AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL
       AND json_array_length(json_extract(s.result,'$.messageIds'))>0
       AND COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)<=?
@@ -236,6 +236,7 @@ export class Store {
     const mirror = this.get('SELECT post_key FROM mirrors WHERE id=?', id);
     if (!mirror) throw new Error('Mirror not found');
     this.run('INSERT OR IGNORE INTO native_copies(source_key,platform,copy_id) VALUES(?,?,?)', String(mirror.post_key), platform, copyId);
+    this.run("UPDATE jobs SET state='cancelled',error='manual_mirror_registered' WHERE kind='publish' AND aggregate_id=? AND destination=? AND state IN ('pending','failed','review')", String(mirror.post_key), platform);
     if (platform !== 'x') return;
     this.run('INSERT OR IGNORE INTO manual_x_links(mirror_id,x_id) VALUES(?,?)', id, copyId);
     this.run("UPDATE mirrors SET state='matched',matched_x_id=? WHERE id=?", copyId, id);
@@ -343,9 +344,9 @@ export class Store {
     const attention = this.all("SELECT * FROM jobs WHERE state IN ('failed','unknown','review') ORDER BY created_at DESC LIMIT 200").map(r => this.jobRow(r));
     return [...attention, ...this.jobs(limit)].filter(j => !seen.has(j.id) && Boolean(seen.add(j.id)));
   }
-  telegramDeleteBy(sourcePostId: string): string | undefined {
+  telegramDeleteBy(sourcePostId: string, platform = '*'): string | undefined {
     const r = this.get(`SELECT MIN(COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)) AS at FROM steps s JOIN jobs j ON j.id=s.job_id
-      WHERE j.kind='publish' AND j.destination='telegram' AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=?`, sourcePostId);
+      WHERE j.kind='publish' AND j.destination='telegram' AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND j.aggregate_id GLOB ?`, sourcePostId, `${platform}:*`);
     return r?.at ? new Date(Date.parse(String(r.at)) + 48 * 3600_000).toISOString() : undefined;
   }
   telegramDeletionFailures(): Job[] {
@@ -376,9 +377,9 @@ export class Store {
     const r = this.get("SELECT s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND j.aggregate_id=? AND j.destination=? AND s.step_key=? AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL", aggregateId, destination, key);
     return r && decode<RemoteRef>(r.result);
   }
-  deliveredCopies(sourcePostId: string, destination?: Destination): Array<{ jobId: string; key: string; destination: Destination; ref: RemoteRef }> {
-    return this.all("SELECT s.job_id,s.step_key,j.destination,s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND s.state IN ('succeeded','stale','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND (? IS NULL OR j.destination=?)",
-      sourcePostId, destination ?? null, destination ?? null)
+  deliveredCopies(sourcePostId: string, destination?: Destination, platform = '*'): Array<{ jobId: string; key: string; destination: Destination; ref: RemoteRef }> {
+    return this.all("SELECT s.job_id,s.step_key,j.destination,s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND s.state IN ('succeeded','stale','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND (? IS NULL OR j.destination=?) AND j.aggregate_id GLOB ?",
+      sourcePostId, destination ?? null, destination ?? null, `${platform}:*`)
       .map(r => ({ jobId: String(r.job_id), key: String(r.step_key), destination: r.destination as Destination, ref: decode<RemoteRef>(r.result) }));
   }
   sentSteps(jobId: string): Array<{ rowid: number; state: string; sourcePostId: string; ref?: RemoteRef; outdated: boolean }> {
@@ -417,20 +418,21 @@ export class Store {
     const { platform } = post;
     if (platform === 'telegram') {
       const { chatId, messageId } = telegramSourceId(post.id);
-      return this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination='telegram' AND json_extract(s.result,'$.chatId')=? AND EXISTS (SELECT 1 FROM json_each(s.result,'$.messageIds') WHERE value=?) LIMIT 1", chatId, messageId) ? 'known' : undefined;
+      if (this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination='telegram' AND json_extract(s.result,'$.chatId')=? AND EXISTS (SELECT 1 FROM json_each(s.result,'$.messageIds') WHERE value=?) LIMIT 1", chatId, messageId)) return 'known';
     }
     const ids = [post.id, ...post.earlierVersions ?? []].map(id => platform === 'argon' ? argonPostId(id) : id);
-    if (ids.some(id => this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.result IS NOT NULL AND (json_extract(s.result,'$.id')=? OR json_extract(s.result,'$.uri')=?) LIMIT 1", platform, id, id))) return 'known';
-    const started = this.all("SELECT s.content,j.state FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.state='started'", platform);
+    if (platform !== 'telegram' && ids.some(id => this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.result IS NOT NULL AND (json_extract(s.result,'$.id')=? OR json_extract(s.result,'$.uri')=?) LIMIT 1", platform, id, id))) return 'known';
+    const started = this.all("SELECT s.content,j.state FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND j.kind='publish' AND s.state='started'", platform);
+    if (started.some(r => r.state === 'running')) return 'pending';
     const text = normalizeText(post.text);
     if (started.some(r => {
       const sent = normalizeText(decode<{ text: string }>(r.content).text);
       return sent === text || (Boolean(sent && text) && (sent.includes(text) || text.includes(sent) || similarity(sent, text) >= 0.6));
     })) return 'possible';
-    return started.some(r => r.state === 'running') ? 'pending' : undefined;
+    return undefined;
   }
   deliveriesSince(destination: Destination, since: string): number {
-    return Number(this.get("SELECT COUNT(*) AS n FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND j.destination=? AND s.started_at>=? AND s.state<>'rejected'", destination, since)?.n);
+    return Number(this.get("SELECT COUNT(*) AS n FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND j.destination=? AND COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)>=? AND s.state<>'rejected'", destination, since)?.n);
   }
   syncedBatchesSince(since: string): number {
     return Number(this.get("SELECT COUNT(DISTINCT aggregate_id) AS n FROM jobs WHERE kind='publish' AND created_at>=? AND aggregate_id NOT GLOB 'local:*'", since)?.n);

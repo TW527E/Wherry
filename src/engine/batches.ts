@@ -93,7 +93,7 @@ export class Batches {
 
   discard(member: StoredPost, reason: 'x_post_edited' | 'x_post_deleted', now: string): Destination[] {
     this.store.updatePost(member.key, 'deleted', reason);
-    const copies = [...member.post.earlierVersions ?? [], member.post.id].flatMap(id => this.store.deliveredCopies(id).map(copy => ({ id, destination: copy.destination })));
+    const copies = [...member.post.earlierVersions ?? [], member.post.id].flatMap(id => this.store.deliveredCopies(id, undefined, member.post.platform).map(copy => ({ id, destination: copy.destination })));
     for (const { id, destination } of copies) this.store.enqueue('retract', Store.postKey(member.post.platform, id), destination, now);
     if (member.batchId && this.store.batchPosts(member.batchId).every(post => post.classification === 'deleted')) {
       this.store.dropPendingMirror(member.batchId);
