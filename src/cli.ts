@@ -6,7 +6,7 @@ import { readFile, writeFile, chmod } from 'node:fs/promises';
 import { loadConfig, type AppConfig } from './config.js';
 import { Store } from './store.js';
 import { createRuntime, createWeb } from './app.js';
-import { safeError } from './engine.js';
+import { safeError } from './errors.js';
 import { resolveBrowserPlan, verifyBrowserPlan } from './platforms/browser.js';
 import { loginInteractive, exportSession, installSession } from './platforms/x.js';
 import { parseSessionFile } from './platforms/session.js';

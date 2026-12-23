@@ -1,5 +1,6 @@
 import type { AppConfig } from './config.js';
-import { Engine, Worker, safeError } from './engine.js';
+import type { Engine, Worker } from './engine.js';
+import { safeError } from './errors.js';
 import { Store } from './store.js';
 import { ago, PLATFORM_NAMES, readableEvent } from './labels.js';
 import { similarity } from './text.js';
