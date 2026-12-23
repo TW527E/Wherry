@@ -244,7 +244,7 @@ sync_source() {
     return 0
   fi
   log "同步程式碼：$SOURCE_DIR → $PREFIX"
-  local -a excluded=(.git data node_modules .env '.env.*' x-session.json '*.session.json')
+  local -a excluded=(.git data node_modules .env '.env.*' 'wherry.toml*' x-session.json '*.session.json')
   (( DO_BUILD )) && excluded+=(dist)
   local name rsync_excludes=() tar_excludes=()
   for name in "${excluded[@]}"; do

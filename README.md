@@ -97,15 +97,15 @@ X 官方 Automation Rules 明文禁止 `scripting the X website`，並寫明**�
 需要 Node.js 24 以上。
 
 ```bash
-cp .env.example .env      # 填入設定
 npm install
 npm run verify            # 型別檢查 + 測試 + 建置
+npm run cli -- setup      # 逐題問你要用哪些平台，產生 wherry.toml
 npm run cli -- doctor     # 檢查設定與實際偵測到的瀏覽器
-npm run cli -- login      # 開瀏覽器手動登入 X（只需一次）
+npm run cli -- login      # 啟用 X 時才需要，開瀏覽器手動登入一次
 npm run cli -- serve      # 啟動排程、worker 與網頁介面
 ```
 
-**`login` 不能省**：X 讀取靠一個持久化瀏覽器 profile。`login` 用你選的瀏覽器開可見視窗，你手動登入（含兩步驟驗證）後回終端機按 Enter，session 就存進 `X_PROFILE_DIR`，之後 `scan`／`serve` 都以無頭模式重用。沒登入的話會撞到登入牆、讀不到任何推文（`scan` 會回報 session 未登入）。
+**啟用 X 時才需要 `login`**：X 讀取靠一個持久化瀏覽器 profile。`login` 用你選的瀏覽器開可見視窗，你手動登入（含兩步驟驗證）後回終端機按 Enter，session 就存進 `X_PROFILE_DIR`，之後 `scan`／`serve` 都以無頭模式重用。沒登入的話會撞到登入牆、讀不到任何推文（`scan` 會回報 session 未登入）。
 
 **先用 preview 確認行為**：預設 `APP_MODE=preview` 時，讀取、分類、組批次照常執行（讀 X 是唯讀的），只有「發布」換成 stub 不對外送出。在網頁按「立刻檢查」就能看到偵測到哪些推文、預計發什麼。確認無誤再改 `live`。**改 `live` 時請換一個新的 `DATA_DIR`**：preview 的工作已記為 `succeeded`，沿用同一個資料目錄不會把它們補發到真實平台。
 
@@ -116,6 +116,14 @@ npm run cli -- serve      # 啟動排程、worker 與網頁介面
 
 <a id="config"></a>
 ## 設定重點
+
+`npm run cli -- setup` 會逐題問你，並寫進 `wherry.toml`：
+
+- 已經有 `.env` 時，先把裡面的設定自動搬過去，原檔備份為 `.env.bak`。
+- 只問還沒決定過的設定，所以更新程式後再跑一次，就只會看到新增的。`setup --all` 會全部重問，並以現在的值當預設。
+- 在終端機執行 `serve` 時，如果有還沒決定的設定，或 `.env` 還沒搬，會先問你要不要設定；選 n 就照原樣啟動。背景服務不會停下來問，只在日誌提醒。
+
+自己寫也可以。設定寫在 `wherry.toml`、`.env` 或環境變數都行，同一個設定以環境變數優先，其次是 `.env`。下表用環境變數的名稱；在 `wherry.toml` 裡，`X_HANDLE` 就是 `[x]` 底下的 `handle`，`POLL_SECONDS` 就是最上層的 `poll_seconds`（[規則](docs/configuration.md#loading)）。
 
 | 變數 | 說明 |
 |---|---|
@@ -148,6 +156,7 @@ npm run cli -- serve      # 啟動排程、worker 與網頁介面
 ### CLI
 
 ```bash
+npm run cli -- setup                     # 把 .env 搬進 wherry.toml，並詢問還沒決定的設定；--all 全部重問
 npm run cli -- serve                     # 常駐：輪詢、worker、網頁介面
 npm run cli -- once                      # 跑一輪：收集 → 收斂串文 → 發布
 npm run cli -- scan                      # 只收集，不發布
@@ -163,7 +172,7 @@ npm run cli -- export-session            # 匯出 X 登入到 X_SESSION_FILE
 npm run cli -- import-session            # 安裝 X_SESSION_FILE 的登入
 ```
 
-`status` 與 `doctor` 在服務執行中也能用；其他命令需要獨占資料目錄，請先停止服務。
+`setup`、`status` 與 `doctor` 在服務執行中也能用（改完設定要重新啟動服務）。資料庫需要升級時，請先停止服務再執行 `status` 或 `doctor`。其他命令需要獨占資料目錄，請先停止服務。
 
 `action` 的動作與 Telegram 指令對應同一套操作：
 
@@ -266,7 +275,7 @@ Telegram 只允許 bot 刪 48 小時內的訊息。刪除失敗會保留失敗�
 
 你在 Bluesky／dvd.chat 發原生貼文時，工具**先寫入資料庫再發 Telegram 提醒**，並建立一筆 pending mirror（文字指紋＋媒體指紋，有效 72 小時）。
 
-只有「你可能還在手動搬到 X」的貼文才是候選：首次掃描下游帳號時的歷史（基準快照）不算，已配對到某則 X 貼文的也會退出比對。否則短貼文幾乎必然「像」某則舊文而被攔下審核。
+只有「你可能還在手動搬到 X」的貼文才是候選：首次掃描下游帳號時，最近 72 小時的公開原創主文也會加入比對，但不會自動補發。已配對到某則 X 貼文的會退出對 X 的比對。
 
 X 出現新批次時：
 
@@ -287,7 +296,7 @@ X 出現新批次時：
 <a id="state"></a>
 ## 資料與狀態
 
-SQLite 在 `DATA_DIR/crosspost.sqlite`（WAL、權限 600），媒體快取在 `DATA_DIR/media`，X profile 在 `DATA_DIR/x-profile`。
+SQLite 在 `DATA_DIR/crosspost.sqlite`（WAL、權限 600；更新程式後會自動升級並先留備份，[說明](docs/configuration.md#maintenance)），媒體快取在 `DATA_DIR/media`，X profile 在 `DATA_DIR/x-profile`。
 
 | 工作狀態 | 意義 |
 |---|---|

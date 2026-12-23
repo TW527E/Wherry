@@ -1,0 +1,49 @@
+# 執行 setup 會逐題問你並產生 wherry.toml；也可以自己複製這個檔案再填。裡面會有密碼與 token，不要提交。
+# 這裡只列常用設定，寫的都是預設值。全部設定、範圍與憑證取得步驟：docs/configuration.md
+#
+# 文件裡的設定名稱都能寫進這個檔案：X_HANDLE 就是 [x] 底下的 handle，POLL_SECONDS 就是最上層的 poll_seconds。
+# 環境變數與 .env 有同名設定時，以它們為準。用 doctor 指令可以看到哪些被蓋掉。
+
+# preview：模擬發布，不會真的發文。live：真的發布。
+app_mode = "preview"
+
+# 從哪些平台同步出去、要發到哪些平台：x、bluesky、sharkey、telegram、argon。
+# 一則貼文會發到 destinations 裡除了原平台以外的每一個。列出的平台都要在下面啟用。
+sources = ["x"]
+destinations = []
+
+data_dir = "./data"
+
+# X 禁止自動發文，帳號可能被停用；開 publish 之前請先讀 README 的說明。
+[x]
+enabled = false
+handle = ""              # 自己的帳號，不含 @
+publish = false          # 允許自動發文；destinations 也要有 "x" 才會發
+publish_daily_limit = 20
+
+[bluesky]
+enabled = false
+identifier = ""          # 完整 handle，不含 @
+app_password = ""        # 應用程式密碼，不是主密碼
+
+[sharkey]
+enabled = false
+url = "https://dvd.chat"
+username = ""            # 不含 @
+token = ""
+
+[telegram]
+enabled = false
+bot_token = ""
+owner_id = ""            # 你的數字 user ID
+public_chat_id = ""      # 要發文的頻道，數字 ID，常以 -100 開頭
+poll_commands = false    # true 才處理指令與按鈕；sources 有 "telegram" 時必須開
+
+[argon]
+enabled = false
+url = ""
+username = ""
+app_password = ""
+
+[video]
+enabled = false          # 同步影片，需要安裝 ffmpeg

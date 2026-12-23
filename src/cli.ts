@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { readFile, writeFile, chmod } from 'node:fs/promises';
 import { loadConfig, type AppConfig } from './config.js';
+import { readConfigFile, readDotenv, type ConfigFile } from './config-file.js';
+import { DATABASE_VERSION } from './migrations.js';
+import { confirm, openTerminal, pendingSetup, setup, type Pending } from './setup.js';
 import { Store } from './store.js';
 import { createRuntime, createWeb } from './app.js';
 import { safeError } from './errors.js';
@@ -15,6 +17,7 @@ import type { Destination } from './types.js';
 const usage = `wherry — keeps your posts in sync across platforms
 
 Usage:
+  wherry setup [--all]         Move .env into wherry.toml and ask about settings you have not decided on (--all: every one)
   wherry serve                 Run the scheduler, worker and Web UI
   wherry once                  Run one collect + seal + publish cycle
   wherry status                Print jobs, batches and recent events
@@ -29,19 +32,29 @@ Usage:
   wherry export-session        Export the X login to X_SESSION_FILE (default: data/x-session.json)
   wherry import-session        Install the session file at X_SESSION_FILE into this machine's X profile
 
+Settings come from the environment, then .env, then wherry.toml (or the file WHERRY_CONFIG names).
 SOURCES lists the platforms whose posts are synced, DESTINATIONS the platforms they go to.
 Nothing is posted to X unless X_PUBLISH=true and DESTINATIONS includes x; X forbids that kind of automation.`;
-
-if (existsSync('.env')) process.loadEnvFile();
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const command = argv[0];
   if (!command || command === 'help' || command === '--help' || command === '-h') { console.log(usage); return 0; }
-  const config = loadConfig();
+  // Before .env joins the environment: setup may move it away.
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (command === 'setup') {
+    if (!interactive) throw new Error('setup asks questions, so run it in a terminal');
+    const terminal = openTerminal();
+    try { await setup(terminal, { all: argv.includes('--all') }); } finally { terminal.close(); }
+    return 0;
+  }
+  const pending: Pending = command === 'serve' || command === 'doctor' ? pendingSetup() : { questions: [], convertible: 0 };
+  if (command === 'serve' && (pending.questions.length || pending.convertible)) await offerSetup(pending, interactive);
+  for (const [key, value] of Object.entries(readDotenv().values)) if (value !== undefined) process.env[key] ??= value;
+  const file = readConfigFile(), config = loadConfig(process.env, file);
   if (command === 'status' || command === 'doctor') {
     const store = new Store(config.databasePath);
-    try { if (command === 'status') printStatus(store, config); else printDoctor(store, config); } finally { store.close(); }
+    try { if (command === 'status') printStatus(store, config); else printDoctor(store, config, pending, file); } finally { store.close(); }
     return 0;
   }
   const runtime = createRuntime(config);
@@ -140,19 +153,30 @@ function toolStatus(path: string): string {
   catch { return `problem — cannot run ${path}`; }
 }
 
-function printDoctor(store: Store, config: AppConfig): void {
+async function offerSetup({ questions, convertible }: Pending, interactive: boolean): Promise<void> {
+  const open = questions.length ? `有還沒決定的設定：${questions.join('、')}。` : '';
+  // A service has nobody to ask, and keeping .env is fine there.
+  if (!interactive) { if (open) console.log(`${open}執行 setup 可以逐項設定。`); return; }
+  const terminal = openTerminal();
+  try {
+    if (await confirm(terminal, `${open}${convertible ? '.env 可以自動搬進 wherry.toml。' : ''}現在設定嗎？選 n 就照目前的設定啟動。`, true)) await setup(terminal, { agreed: true });
+  } finally { terminal.close(); }
+}
+
+function printDoctor(store: Store, config: AppConfig, pending: Pending, file?: ConfigFile): void {
   const browser = resolveBrowserPlan({ choice: config.x.browser, executablePath: config.x.executablePath });
   let browserStatus: string;
   try { verifyBrowserPlan(browser); browserStatus = `ok — ${browser.description}`; }
   catch (error) { browserStatus = `problem — ${safeError(error)}`; }
   console.log(JSON.stringify({
-    mode: config.mode, paused: store.setting('paused', false), database: config.databasePath, destinations: config.destinations,
+    settingsFile: file ? { path: file.path, overriddenByEnvironment: [...file.settings.keys()].filter(name => process.env[name] !== undefined) } : null, undecidedSettings: pending.questions,
+    mode: config.mode, paused: store.setting('paused', false), database: config.databasePath, databaseVersion: DATABASE_VERSION, destinations: config.destinations,
     sources: config.sources, reads: { x: config.x.enabled, bluesky: config.bluesky.enabled, sharkey: config.sharkey.enabled, telegram: config.sources.includes('telegram'), argon: config.sources.includes('argon') },
     xBrowser: { ...browser, status: browserStatus },
     xSession: store.setting<string>('x:session_state', config.x.enabled ? 'unknown' : 'disabled'),
     video: config.media.video ? { enabled: true, ffmpeg: toolStatus(config.media.ffmpegPath), ffprobe: toolStatus(config.media.ffprobePath) } : { enabled: false },
     telegram: { enabled: config.telegram.enabled, private: Boolean(config.telegram.privateChatId), public: Boolean(config.telegram.publicChatId) },
-    argon: { enabled: config.argon.enabled, url: config.argon.baseUrl || undefined, credentials: Boolean(config.argon.username && config.argon.appPassword) },
+    argon: { enabled: config.argon.enabled, url: config.argon.enabled ? config.argon.baseUrl : undefined, credentials: Boolean(config.argon.username && config.argon.appPassword) },
     xWrites: config.destinations.includes('x') ? `on, at most ${config.x.publishDailyLimit} posts a day — X forbids scripting its website and may suspend the account` : 'off',
   }, null, 2));
 }

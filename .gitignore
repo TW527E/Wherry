@@ -4,6 +4,7 @@ data/
 .env
 .env.*
 !.env.example
+wherry.toml*
 *.log
 .DS_Store
 .mimosa/

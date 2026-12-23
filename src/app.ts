@@ -1,4 +1,4 @@
-import { loadConfig } from './config.js';
+import type { AppConfig } from './config.js';
 import { Engine, Worker, collectCycle } from './engine.js';
 import { safeError } from './errors.js';
 import { SerialWork } from './lifecycle.js';
@@ -21,7 +21,7 @@ export { createWeb } from './web.js';
 
 export type Runtime = ReturnType<typeof createRuntime>;
 
-export function createRuntime(config = loadConfig()) {
+export function createRuntime(config: AppConfig) {
   const store = new Store(config.databasePath);
   const transport = new SafeHttp();
   const collectors: Collector[] = [];

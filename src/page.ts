@@ -305,7 +305,7 @@ $('#scan').addEventListener('click',async()=>{scanning=true;scanBtn();
 try{const r=await post('/api/scan');toast(r.started?'已開始檢查，可以繼續操作，完成後會自動更新':'已有一次檢查正在進行，不用再按')}catch(err){scanning=false;scanBtn();toast('檢查失敗：'+err.message,true)}poll()});
 $('#token-box').addEventListener('submit',async e=>{e.preventDefault();const value=$('#token').value.trim();if(!value){needToken('請輸入權杖。');return}const b=e.submitter;if(b)b.disabled=true;
 try{const r=await fetch('/api/status',{headers:{authorization:'Bearer '+value}});
-if(r.status===401){needToken('權杖不對，伺服器拒絕了（401）。請確認和 .env 裡的 WEB_TOKEN 一樣。');return}
+if(r.status===401){needToken('權杖不對，伺服器拒絕了（401）。請確認和設定裡的 WEB_TOKEN 一樣。');return}
 if(!r.ok){needToken('伺服器回應 HTTP '+r.status+'，請稍後再試。');return}
 memToken=value;try{localStorage.setItem('webToken',value)}catch{}$('#token-box').hidden=true;$('#token').value='';toast('權杖正確，已連線');load()}
 catch{needToken('連不上 Wherry，無法驗證權杖。')}finally{if(b)b.disabled=false}});

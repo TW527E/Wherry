@@ -1,6 +1,6 @@
 # 設定與維運參考
 
-本文件說明 [`src/config.ts`](../src/config.ts) 讀取的設定、憑證取得方法與維運方式。可直接使用的安全起點是 [`.env.example`](../.env.example)；日常操作入口見 [README](../README.md)。未啟用的帳戶欄位可以留空，不需要為了啟動工具申請所有平台的憑證。
+本文件說明 [`src/config.ts`](../src/config.ts) 讀取的設定、憑證取得方法與維運方式。可直接使用的安全起點是 [`wherry.example.toml`](../wherry.example.toml)（常用設定）或 [`.env.example`](../.env.example)（全部設定）；日常操作入口見 [README](../README.md)。未啟用的帳戶欄位可以留空，不需要為了啟動工具申請所有平台的憑證。
 
 ## 目錄
 
@@ -16,13 +16,51 @@
 <a id="loading"></a>
 ## 載入規則
 
-1. CLI 使用 Node 內建的 `process.loadEnvFile()` 讀取**目前工作目錄**的 `.env`（檔案不存在就略過）。已由 shell、容器或服務管理器設定的環境變數優先，不會被 `.env` 覆蓋。改檔後須重新啟動程式。
-2. 下表的預設值指「沒有設定該環境變數」時的值。字串欄位多數也會在空字串時採用預設；**布林與整數不能一概留空**。
-3. 布林值只有小寫 `true` 會變成真；`false`、空字串、`1`、`yes`、`TRUE` 都會變成假。請只用 `true`／`false`。尤其 `X_SANDBOX` 要採自動預設時，應整行省略或註解，不能填空白或 `auto`。
-4. 整數必須落在表列範圍內，上下限都包含；使用不帶單位的十進位數字。空字串會轉成 `0`，本表整數設定都會因此驗證失敗。
-5. 路徑以**工作目錄**解析，不是以 `.env` 所在位置解析。不要依賴 `~`、`$DATA_DIR` 或 `${DATA_DIR}` 展開；`.env` 不做變數展開。含空白的路徑請加雙引號，伺服器上建議用絕對路徑。
+1. 設定可以寫在三個地方，同一個設定以前面的為準：**環境變數**（shell、容器或服務管理器）→ 工作目錄的 **`.env`** → **`wherry.toml`**（先找工作目錄，再找環境變數 `DATA_DIR` 指的資料目錄）。檔案不存在就略過；改檔後須重新啟動程式。`doctor` 會列出讀到的 `wherry.toml`，以及其中哪些設定被環境變數或 `.env` 蓋掉。
+2. 下表的預設值指「哪裡都沒有設定」時的值。字串欄位多數也會在空字串時採用預設；**布林與整數不能留空**，要用預設就整行省略或註解。
+3. 布林值只接受小寫 `true`／`false`，其他寫法（空字串、`1`、`yes`、`TRUE`、`auto`）會報錯並停止啟動。
+4. 整數必須落在表列範圍內，上下限都包含；使用不帶單位的十進位數字。
+5. 路徑以**工作目錄**解析，不是以 `.env` 所在位置解析。不要依賴 `~`、`$DATA_DIR` 或 `${DATA_DIR}` 展開；`.env` 與 `wherry.toml` 都不做變數展開。含空白的路徑請加雙引號，伺服器上建議用絕對路徑。
 6. `X_PROFILE_DIR`／`X_SESSION_FILE` 留空才會跟隨 `DATA_DIR`。若寫死 `./data/x-profile`，之後改 `DATA_DIR` 不會一起搬動它。
 7. `.env.example` 同時列出必填與選填設定；有預設值的選填項目可保留註解，該行仍寫出預設值供參考。未知鍵不會自動變成新功能；沒有 `X_PASSWORD`、`MAX_IMAGE_BYTES` 或回填歷史貼文開關。
+
+### 用 `wherry.toml`
+
+最簡單的做法是執行 `npm run cli -- setup`，它會：
+
+1. 找到 `.env` 時先問你，再把裡面的 Wherry 設定搬進 `wherry.toml`。原檔備份為 `.env.bak`，已有同名備份時會加上時間戳記。不屬於 Wherry 的變數（例如 `TZ`、代理設定）留在新的 `.env`。
+2. 以前寫成 `TRUE`、`yes` 或空白的開關，一直都被當成關閉。搬的時候會重新問你，或照原本的效果寫成 `false` 並告訴你。
+3. 逐題詢問還沒決定過的設定。輸入密碼與 token 時不會顯示在畫面上。
+4. 全部答完、確認能用才寫檔（權限 600）。中途按 Ctrl+C 不會改動任何檔案；原本已有 `wherry.toml` 時，會把舊檔備份為 `wherry.toml.bak`。一般排版會保留註解，遇到無法直接修改的排版會用範本重寫，原註解仍可從備份找回。
+
+若從範例檔開始，平台開關已經設成關閉，請用 `setup --all` 重新選擇。
+
+「還沒決定」是指檔案、`.env` 與環境變數裡都沒有，或值不能用。`doctor` 的 `undecidedSettings` 會列出來。時間、數量上限這類有合理預設的設定不會問，要改就自己寫進檔案。
+
+自己寫的話，複製 [`wherry.example.toml`](../wherry.example.toml) 為 `wherry.toml`，再執行 `chmod 600 wherry.toml`。下面各表的設定**全部**都能寫進去，名稱只有一條規則：把 `[區段]` 和鍵用底線接起來、轉成大寫，就是表裡的名稱。
+
+| 表裡的名稱 | `wherry.toml` |
+|---|---|
+| `X_HANDLE` | `[x]` 底下的 `handle = "owner"` |
+| `TELEGRAM_PUBLIC_CHAT_ID` | `[telegram]` 底下的 `public_chat_id = -1001234567890` |
+| `POLL_SECONDS` | 最上層（第一個 `[區段]` 之前）的 `poll_seconds = 120` |
+| `SOURCES` | 最上層的 `sources = ["x", "bluesky"]`；寫成 `"x,bluesky"` 也可以 |
+| `SHARKEY_SIGNATURE` | `[sharkey]` 底下的 `signature = '?[{platform} 原文]({url})'`；內容有雙引號時，用單引號包起來就不必跳脫 |
+
+- 寫錯名稱會直接報錯並提示最接近的設定，不會悄悄忽略；`.env` 裡寫錯的名稱則不會有提示。
+- 檔案放在別處時，用環境變數 `WHERRY_CONFIG` 指定路徑；指定了卻讀不到會報錯。
+- 自己從 `.env` 換過來時，搬過去的設定要從 `.env` 刪掉，否則仍以 `.env` 為準。
+- systemd 與 Docker 部署沿用原本的環境檔即可。更新後要設定新增的項目，就在服務的環境裡執行 `setup`：環境檔已經決定的不會再問，其餘寫進資料目錄的 `wherry.toml`，重新啟動服務後生效。Docker 用的 `.env` 請不要在主機上轉換，容器會讀不到。
+
+  ```bash
+  # Docker
+  docker compose run --rm bridge node dist/cli.js setup && docker compose restart bridge
+  # systemd（路徑依你的安裝調整）
+  sudo systemd-run --pty --wait --collect --uid=crosspost --gid=crosspost \
+    --property=EnvironmentFile=/etc/crosspost-bridge/crosspost-bridge.env \
+    --working-directory=/opt/Twitter-Sharkey-Bluesky /usr/bin/node dist/cli.js setup
+  sudo systemctl restart crosspost-bridge.service
+  ```
 
 **preview 不是離線沙盒。** 它使用模擬 publisher，不送出平台貼文、Telegram 提醒／告警／指令回覆；但已啟用的來源仍會連網讀取，媒體可能下載，本機基準、批次與模擬送出狀態仍會保存。Telegram 命令輪詢只在 `live` 啟動。需要完全離線時，停用所有來源及 Telegram，且不要執行 `login`／`import-session` 等會連線的命令。
 
@@ -34,7 +72,7 @@
 | 設定鍵 | 預設值 | 作用、格式與限制 | 如何取得／選擇 |
 |---|---|---|---|
 | `APP_MODE` | `preview` | 僅接受 `preview` 或 `live`。前者模擬發布，後者真的發布；X 只有開了 `X_PUBLISH` 才會自動發文。 | 先以 preview 核對分類；確認帳號、目的地與資料目錄後才改 live。 |
-| `SOURCES` | `x` | 逗號分隔 `x`、`bluesky`、`sharkey`、`telegram`、`argon`。這些平台上你自己的新貼文會發到 `DESTINATIONS` 裡除了原平台以外的每一個。明確列出的平台都必須啟用；`telegram` 另需 `TELEGRAM_POLL_COMMANDS=true` 與 `TELEGRAM_PUBLIC_CHAT_ID`，而且只在 `live` 收得到貼文。 | 想從哪裡發文就列哪裡，見 [README 的互相同步](../README.md#any-to-any)。沒列的 Bluesky／Sharkey 仍會被讀取，但只用來提醒與辨認鏡像。 |
+| `SOURCES` | `x` | 逗號分隔 `x`、`bluesky`、`sharkey`、`telegram`、`argon`。這些平台上你自己的新貼文會發到 `DESTINATIONS` 裡除了原平台以外的每一個。單獨設定 `x` 等同預設值，等到 `X_ENABLED=true` 才讀取。其他組合裡的每個平台都必須啟用。`telegram` 另需 `TELEGRAM_POLL_COMMANDS=true` 與 `TELEGRAM_PUBLIC_CHAT_ID`，而且只在 `live` 收得到貼文。 | 想從哪裡發文就列哪裡，見 [README 的互相同步](../README.md#any-to-any)。沒列的 Bluesky／Sharkey 仍會被讀取，但只用來提醒與辨認鏡像。 |
 | `DESTINATIONS` | 空清單 | 逗號分隔 `bluesky`、`sharkey`、`telegram`、`argon`、`x`；會去除項目前後空白與重複值。含 `x` 時必須 `X_ENABLED=true` 且 `X_PUBLISH=true`。控制對外發布，不控制來源收集或 Telegram 私聊／告警。 | 只列出你要公開發布的平台。Bluesky／Sharkey 必須啟用對應來源；Telegram 要另設 public chat；`argon` 要 `ARGON_ENABLED=true`。 |
 | `DATA_DIR` | 工作目錄下的 `data` | 私密、可寫的狀態根目錄；SQLite 固定為其中的 `crosspost.sqlite`。同一目錄只可由一個執行中的實例使用。 | 自行建立並指定；新測試可用 `./data-preview`，systemd 的位置見 [部署文件](../deploy/README.md)。自訂目錄也須自行排除版控與公開備份。 |
 | `HOST` | `127.0.0.1` | Web 監聽位址。只有字面值 `127.0.0.1`、`::1` 可不設 token；其他值（包括 `localhost`）必須搭配長度至少 32 的 `WEB_TOKEN`。 | 本機／主機部署保持 loopback。容器內若需讓轉發連接埠可達，見 [Docker](#docker)。 |
@@ -58,7 +96,7 @@ Web 頁面可輸入 token；目前 UI 會把它保存在該瀏覽器來源的 `l
 | `X_HEADLESS` | `true` | 來源讀取是否無頭。`login` 固定用可見視窗，匯入／匯出固定用無頭瀏覽器，不受本值改變。 | 有桌面且要觀察讀取時可暫設 false；無桌面的 VPS 保持 true。 |
 | `X_MAX_PAGES` | `4` | 單次讀取的捲動／解析輪數，整數 **1–10**。讀到上次的檢查點就停；還沒讀到時最多放寬到 5 倍（不超過 30 輪）。不是每天篇數或串文長度上限。 | 積壓超過掃描範圍時可適度提高；不保證讀到所有內容，更不應用於大量抓取。 |
 | `X_SESSION_FILE` | `DATA_DIR/x-session.json` | `export-session` 寫入與 `import-session` 讀取的檔案路徑；空字串採預設。檔案接受上限固定 **262144 bytes（256 KiB）**。 | 由 `export-session` 產生，不是任意瀏覽器 cookie 匯出檔；自訂位置要先建立私密父目錄。 |
-| `X_SANDBOX` | **Linux 且 UID=0：`false`；其他環境：`true`** | Chromium sandbox 開關。不設定時依平台與使用者判斷；若強制設定，仍按一般布林規則解析。設 false 會降低瀏覽器隔離。 | 正式部署使用非 root 專用帳戶並保留 sandbox。只有了解環境限制時才明確覆寫，勿以空值或 `auto` 表示自動。 |
+| `X_SANDBOX` | **Linux 且 UID=0：`false`；其他環境：`true`** | Chromium sandbox 開關。不設定時依平台與使用者判斷；若要設定，只接受 `true`／`false`。設 false 會降低瀏覽器隔離。 | 正式部署使用非 root 專用帳戶並保留 sandbox。只有了解環境限制時才明確覆寫；要自動判斷就整行省略。 |
 
 `chrome-beta`／`msedge-beta` 也會先查找已知的 stable 安裝位置，找不到才回退到對應 channel；它們不是版本鎖定。若需要精確執行檔，使用 `X_BROWSER=path` + `CHROMIUM_PATH`。作業系統的 `HOME`／Windows 安裝路徑環境變數會影響自動偵測，這些不是本程式的應用設定鍵。
 
@@ -114,8 +152,8 @@ X 目前只辨認頁面可見的警告文案，若帳戶設定隱藏了警告，
 | `TELEGRAM_BOT_TOKEN` | 空字串 | Bot API 憑證；持有者可控制 bot，也可能接觸 bot 收到的檔案。 | 透過 [官方 BotFather](https://t.me/BotFather) 建立／管理 bot，不向第三方索取。 |
 | `TELEGRAM_OWNER_ID` | 空字串 | 唯一允許下指令、點按提醒與上傳 session 的本人數字 user ID。 | 從自己與 bot 私聊的 `message.from.id` 取得；不能填 bot ID 或 `@username`。 |
 | `TELEGRAM_PRIVATE_CHAT_ID` | `TELEGRAM_OWNER_ID`；兩者皆空則空 | 手動 X 提醒、命令回覆與 session 管理的私人 chat。只接受 owner 在指定私人 chat 的操作。 | 從 `message.chat.id` 核對，並確認 `message.chat.type` 為 `private`。先向 bot 送出 `/start`。 |
-| `TELEGRAM_PUBLIC_CHAT_ID` | 空字串 | 對外同步的目的地；還需 `live`、Telegram enabled/token，且 `DESTINATIONS` **包含 `telegram`**。 | 從自己要發文的頻道取得數字 ID，並給 bot 最小必要發文權。僅填此值不會啟用對外同步。 |
-| `TELEGRAM_POLL_COMMANDS` | `false` | `live` 下設 true 才登記 `/` 指令選單，以 25 秒長輪詢接收指令、按鈕、回覆與 session 檔案；回應後稍候 0.5 秒再輪詢。preview 不啟動輪詢。 | 要透過 bot 管理時才開；false 仍可在 live 發送提醒與告警，但提醒按鈕／回覆不會被處理。 |
+| `TELEGRAM_PUBLIC_CHAT_ID` | 空字串 | 要讀取或發文的頻道。對外發布還需 `live`、Telegram enabled/token，且 `DESTINATIONS` **包含 `telegram`**。 | 從自己要發文的頻道取得數字 ID，並給 bot 最小必要發文權。僅填此值不會啟用對外同步。 |
+| `TELEGRAM_POLL_COMMANDS` | `false` | `live` 下設 true 才登記 `/` 指令選單，以 25 秒長輪詢接收指令、按鈕、回覆、頻道貼文與 session 檔案；回應後稍候 0.5 秒再輪詢。preview 不啟動輪詢。 | 要透過 bot 管理或同步頻道貼文時開啟；false 仍可在 live 發送提醒與告警，但提醒按鈕／回覆不會被處理。 |
 
 所有非空 Telegram ID 均須為數字字串（驗證格式為 `^-?\d+$`）；頻道 ID 常以 `-100` 開頭，**保留負號**。Owner 使用自己的正數 user ID，不是電話號碼。格式驗證不會替你檢查 chat 是否存在、是否屬於你或 bot 是否有權限。
 
@@ -247,7 +285,7 @@ X 的影片來源取自已登入頁面收到的 GraphQL 回應：X 自己的播�
 
 1. 登入 [Bluesky 官方 App](https://bsky.app/)，到設定中的 **App passwords／應用程式密碼**；也可直接開 [官方入口](https://bsky.app/settings/app-passwords)。選單位置可能隨版本調整。
 2. 建立一組專供本工具使用的 app password，名稱可用 `crosspost-bridge`。不需要為本工具啟用私訊存取。
-3. 將它保存在密碼管理器及私密 `.env` 的 `BLUESKY_APP_PASSWORD`；不要填 Bluesky 主密碼。
+3. 將它保存在密碼管理器及私密設定檔的 `BLUESKY_APP_PASSWORD`；不要填 Bluesky 主密碼。
 4. `BLUESKY_IDENTIFIER` 填同一帳戶的完整 handle（例如 `your-handle.bsky.social`，這只是佔位示例）或 DID；使用 email 時請核對 bootstrap 服務。
 5. 若懷疑外洩，在官方 App 撤銷這組 app password、建立新的並重新啟動服務，不必把其他用途的密碼一併共用。
 
@@ -276,14 +314,14 @@ X 的影片來源取自已登入頁面收到的 GraphQL 回應：X 自己的播�
    | Bot 被加入時的 `result[].my_chat_member.chat.id` | 另一種核對頻道 ID 的來源；不要只看名稱猜 ID。 |
 
 7. 空的 `result` 不表示 ID 是 0，可能是尚無新事件、已被另一輪詢者消耗，或 `allowed_updates` 不包含該事件。若 bot 已使用 webhook，`getUpdates` 不會並行運作；先確認既有服務用途，不要擅自移除其他服務的 webhook。最簡單的隔離方式是為本工具新建專用 bot。
-8. 填妥後，只有正式環境需要互動管理時才設 `APP_MODE=live`、`TELEGRAM_POLL_COMMANDS=true`。若只要私聊／ops 通知，命令輪詢可以保持 false。
+8. 填妥後，正式環境需要互動管理或同步頻道貼文時，才設 `APP_MODE=live`、`TELEGRAM_POLL_COMMANDS=true`。若只要私聊／ops 通知，命令輪詢可以保持 false。
 
 官方參考：[建立 bot](https://core.telegram.org/bots/tutorial)、[getUpdates 與 Update 結構](https://core.telegram.org/bots/api#getupdates)、[Bot FAQ](https://core.telegram.org/bots/faq)。頻道 ID、owner ID 不應交由不明的「查 ID bot」代查；即使 ID 本身不是密碼，完整更新可能含私人內容。
 
 <a id="x-session"></a>
 ## X 登入與 session 安全
 
-**工具只讀 X，不代表 session 憑證本身是唯讀的。** 被竊取的 cookie／profile 可能讓他人取得帳戶控制權。把它們視為密碼，勿放入版本控制、公開雲端連結、日誌、工單或未加密備份。
+**即使關閉自動發文，X session 仍是完整登入憑證。** 被竊取的 cookie／profile 可能讓他人取得帳戶控制權。把它們視為密碼，勿放入版本控制、公開雲端連結、日誌、工單或未加密備份。
 
 ### 本機首次登入
 
@@ -339,7 +377,7 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
 
 - `DATA_DIR/crosspost.sqlite`：來源基準、批次、mirror、已送出步驟、提醒決策、ID 映射及 Telegram 游標；這是防止重複發布的關鍵，不是可任意清空的快取。
 - 整個 `DATA_DIR/media`、`X_PROFILE_DIR`、仍需要保留的 `X_SESSION_FILE`；若路徑移出 `DATA_DIR`，要另外納入。
-- `.env` 或服務的環境檔，與當時程式版本、`package-lock.json`、部署設定的識別資訊。憑證檔和 session 的備份必須加密並限制讀取。
+- `wherry.toml`、`.env` 或服務的環境檔，與當時程式版本、`package-lock.json`、部署設定的識別資訊。憑證檔和 session 的備份必須加密並限制讀取。
 
 ### 安全備份
 
@@ -357,7 +395,7 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
 
 ### 更新與回退
 
-1. 停止服務、備份狀態與私密設定，保存目前可用版本；更新程式碼時不要覆蓋 `.env` 或資料。
+1. 停止服務、備份狀態與私密設定，保存目前可用版本；更新程式碼時不要覆蓋 `wherry.toml`、`.env` 或資料。
 2. 安裝與驗證：
 
    ```bash
@@ -366,9 +404,10 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
    ```
 
    `verify` 已包含型別檢查、測試及 `npm run build`。若是在只有 production dependencies 的執行環境，應於獨立建置環境安裝開發相依後完成驗證，不能以缺少測試工具當成驗證通過。
-3. 比對新版 `.env.example`／本設定表，**逐項補入**新設定，不要複製整份範例蓋掉現有秘密。檢查 `doctor`，再啟動服務。
+3. 執行 `setup` 補上新增的設定（見 [用 `wherry.toml`](#loading)），或比對本設定表自己補；不要複製整份範例蓋掉現有秘密。檢查 `doctor`，再啟動服務。
 4. systemd 的安裝／更新／日誌命令見 [部署文件](../deploy/README.md)；Docker 以新版重新建置映像，但不要刪除資料 bind mount。
-5. 回退程式版本前確認資料庫格式相容；若必須回復舊備份，重新依還原流程對帳。舊狀態不是安全的「撤銷發布」。
+5. 資料庫有版本號（`doctor` 的 `databaseVersion`）。新版程式第一次開啟舊資料庫時會自動升級，並先在資料目錄留下備份，例如 `crosspost.sqlite.v0-20261223T120000Z.bak`；升級失敗時資料庫維持原樣。舊資料庫還有服務在使用時不會升級，會要求先停止服務。備份不會自動刪除，確認新版運作正常後可自行移除。
+6. 資料庫比程式新時，程式會拒絕開啟。要回退程式，先停止服務，用升級前的備份取代 `crosspost.sqlite`，並移走同名的 `-wal`／`-shm` 檔，再依還原流程對帳：備份裡沒有升級後才發出的紀錄。舊狀態不是安全的「撤銷發布」。
 
 更換 X／Bluesky／Sharkey 帳戶、Telegram bot／目的頻道時，不要沿用不相容的來源基準與外送對映。先停機、備份與處理未完成工作，再為新設定建立新的私密狀態目錄。程式發現來源帳戶識別改變時會拒絕繼續，不應繞過該檢查。
 
@@ -400,8 +439,8 @@ Web 介面可透過 SSH 通道存取，例如將本機埠轉送到伺服器 `127
 | 想知道某則為什麼沒同步 | 看網頁介面的「最近讀到的貼文」，每則都列出分類與原因；`self_reply_outside_new_batch` 若伴隨 `never collected` 的 warn 事件，代表上一則沒被收集到（可提高 `X_MAX_PAGES` 或縮短 `POLL_SECONDS`）。 |
 | 外部 URL 被拒絕 | API／媒體通道會拒絕私有、loopback、保留／metadata 位址、不允許的埠與不安全重導向。先核對服務 URL，不要停用防護或嵌入帳密。 |
 | Web 寫入回 401 | 設 token 後須在 UI 填入相同值；未設 token 的 loopback 仍要求 JSON／同來源。不要為了方便把服務直接公開。 |
-| 已有服務時 CLI 回報資料目錄正在使用 | 這是避免兩個 worker／recovery 同時改寫狀態的保護。`status` 與 `doctor` 不受影響；其他操作用現有 Web／Telegram 介面，或停止服務後再執行。鎖由作業系統持有，程式結束（包括被強制終止）就會釋放，不需要手動刪除 `crosspost.sqlite.lock`。 |
+| 已有服務時 CLI 回報資料目錄正在使用 | 這是避免兩個 worker／recovery 同時改寫狀態的保護。`setup` 可以照常執行。`status` 與 `doctor` 遇到需要升級的資料庫時也要先停服務，其他操作可用現有 Web／Telegram 介面，或停止服務後再執行。鎖由作業系統持有，程式結束（包括被強制終止）就會釋放，不需要手動刪除 `crosspost.sqlite.lock`。 |
 
 對 API 與圖片下載，程式提供公開位址驗證、DNS 位址固定、重新導向、大小與逾時限制。**不要把這描述成所有瀏覽器流量都經過同一個 HTTP 通道**；X 瀏覽器另有來源網域／讀取方法限制，仍應使用隔離的服務使用者及合理的系統網路防護。
 
-問題回報只提供版本、作業系統／架構、已遮蔽的錯誤與必要狀態；**不要附上 `.env`、SQLite、完整 Telegram 更新、session 或瀏覽器 profile**。自動遮蔽不保證涵蓋每種秘密，分享前仍需人工檢查。
+問題回報只提供版本、作業系統／架構、已遮蔽的錯誤與必要狀態；**不要附上 `wherry.toml`、`.env`、SQLite（含 `.bak` 備份）、完整 Telegram 更新、session 或瀏覽器 profile**。自動遮蔽不保證涵蓋每種秘密，分享前仍需人工檢查。
