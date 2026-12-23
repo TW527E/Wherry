@@ -182,6 +182,8 @@ export interface HttpOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   followRedirects?: boolean;
+  /** Gives up on the request. */
+  signal?: AbortSignal;
 }
 
 export interface HttpResponse { status: number; headers: Record<string, string>; body: Uint8Array }

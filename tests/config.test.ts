@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
-import { readConfigFile } from '../src/config-file.js';
+import { parseConfig, readConfigFile } from '../src/config-file.js';
 import { loadConfig } from '../src/config.js';
+import { fixed, gather, SETTINGS } from '../src/settings.js';
 
 const root = (path: string): string => fileURLToPath(new URL(`../${path}`, import.meta.url));
 
@@ -85,6 +86,11 @@ test('both example files are valid as they are and change nothing', () => {
   assert.deepEqual(loadConfig(parseEnv(readFileSync(root('.env.example'), 'utf8'))), defaults);
 });
 
+test('a server set up from .env.example leaves every setting to the Telegram bot', () => {
+  const settings = gather(parseEnv(readFileSync(root('.env.example'), 'utf8')));
+  assert.deepEqual([...SETTINGS.map(item => item.name), 'APP_MODE'].filter(name => fixed(settings, name)), []);
+});
+
 test('the command line picks up wherry.toml from its directory, and doctor tells what overrides it', t => {
   const path = write(t, 'poll_seconds = 60\nport = 4000\ndestinations = ["telegram"]\n'), cwd = join(path, '..');
   const output = execFileSync(process.execPath, ['--import', import.meta.resolve('tsx'), root('src/cli.ts'), 'doctor'], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: cwd, PORT: '4001' } });
@@ -115,4 +121,11 @@ test('a misspelled empty TOML table is still an unknown setting', t => {
   assert.throws(() => load(t, '[sharkye]\n'), /unknown setting sharkye/);
   assert.throws(() => load(t, 'x.publish = {}\n'), /unknown setting x.publish/);
   assert.equal(load(t, '[x]\n').x.enabled, false);
+});
+
+test('an empty list of sources in the file means none, anywhere else it means the default', () => {
+  const read = (toml: string, env: NodeJS.ProcessEnv = {}) => loadConfig(env, parseConfig(toml, 'wherry.toml')).sources;
+  assert.deepEqual([read('sources = []'), read('sources = ""'), read(''), loadConfig({ SOURCES: '' }).sources], [[], ['x'], ['x'], ['x']]);
+  assert.deepEqual(read('sources = []', { SOURCES: '' }), []);
+  assert.deepEqual(read('sources = []', { SOURCES: 'x' }), ['x']);
 });

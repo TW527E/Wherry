@@ -70,16 +70,20 @@ function postData(request: Request): unknown {
   try { return request.postDataJSON(); } catch { return undefined; }
 }
 
+export function shownAccounts(switcher: Locator): Promise<string[]> {
+  return switcher.evaluate((node: Element) => [
+    ...((node as HTMLElement).innerText.match(/@\w{1,15}/g) ?? []).map(name => name.slice(1)),
+    ...Array.from(node.querySelectorAll('[data-testid^="UserAvatar-Container-"]')).map(n => n.getAttribute('data-testid')!.slice('UserAvatar-Container-'.length)),
+  ]).catch((): string[] => []);
+}
+
 /** The page has to be signed in as the configured account before anything is written from it. */
 async function requireAccount(page: Page, handle: string): Promise<void> {
   const switcher = page.locator('[data-testid="SideNav_AccountSwitcher_Button"]');
   if (!await switcher.waitFor({ state: 'attached', timeout: COMPOSE_TIMEOUT_MS }).then(() => true, () => false)) {
     throw failure('the browser is not signed in, so nothing was sent; sign in again', { code: 'X_SIGNED_OUT' });
   }
-  const shown = await switcher.evaluate((node: Element) => [
-    ...((node as HTMLElement).innerText.match(/@\w{1,15}/g) ?? []).map(name => name.slice(1)),
-    ...Array.from(node.querySelectorAll('[data-testid^="UserAvatar-Container-"]')).map(n => n.getAttribute('data-testid')!.slice('UserAvatar-Container-'.length)),
-  ]).catch((): string[] => []);
+  const shown = await shownAccounts(switcher);
   if (!shown.length) throw failure('the page does not show which account is signed in, so nothing was sent (its layout may have changed)', { code: 'X_ACCOUNT_UNKNOWN' });
   const other = shown.find(name => name.toLowerCase() !== handle.toLowerCase());
   if (other) throw failure(`the browser is signed in as @${other}, not @${handle}, so nothing was sent`, { code: 'X_WRONG_ACCOUNT' });

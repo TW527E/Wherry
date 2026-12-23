@@ -13,6 +13,7 @@ interface CommandContext { engine: Engine; telegram: TelegramClient; store: Stor
 
 export const TELEGRAM_COMMANDS: Array<{ command: string; args?: string; description: string }> = [
   { command: 'help', description: '顯示所有指令說明' },
+  { command: 'settings', description: '設定：各平台的接收與發送開關、帳號、時間' },
   { command: 'status', description: '查看目前的任務、批次與近期事件' },
   { command: 'sync', description: '立即檢查一次' },
   { command: 'pending', description: '列出等待你處理的批次與其 ID' },
@@ -38,7 +39,7 @@ const helpText = ({ config }: Engine): string => [
   ...TELEGRAM_COMMANDS.map(c => `/${c.command}${c.args ? ` ${c.args}` : ''} — ${c.description}`),
   '',
   '💡 更新 X 登入：打 /session 再上傳 x-session.json（或直接在檔案說明打 /session）。上傳的檔案會在安裝後自動刪除。',
-  `ℹ️ 會同步這些平台上的新貼文：${config.sources.map(p => PLATFORM_NAMES[p]).join('、')}；發到：${config.destinations.map(p => PLATFORM_NAMES[p]).join('、') || '（未設定）'}。`,
+  `ℹ️ 會同步這些平台上的新貼文：${config.sources.map(p => PLATFORM_NAMES[p]).join('、') || '（未設定）'}；發到：${config.destinations.map(p => PLATFORM_NAMES[p]).join('、') || '（未設定）'}。`,
   config.destinations.includes('x') ? 'ℹ️ 已開啟自動發到 X。X 不允許這種自動操作，帳號可能被限制或停用。' : 'ℹ️ 不會自動發到 X；其他平台的新貼文會提醒你手動發。',
 ].join('\n');
 

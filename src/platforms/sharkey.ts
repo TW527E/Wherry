@@ -137,6 +137,12 @@ export class SharkeyClient implements Publisher, Collector {
     });
   }
 
+  /** Whose token this is, if it may tell: that takes read:account, which posting does not need. */
+  async tokenOwner(): Promise<string | undefined> {
+    try { const id = object(await this.api('i', {}))?.id; return noteId(id) ? id : undefined; }
+    catch (error) { if ((error as PlatformError).status === 403) return undefined; throw error; }
+  }
+
   private resolveFolder(): Promise<string | null> {
     if (this.folderId !== undefined) return Promise.resolve(this.folderId);
     const name = this.config.driveFolder;

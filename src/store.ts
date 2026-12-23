@@ -55,6 +55,7 @@ export class Store {
     return () => { if (lock.isOpen) lock.close(); };
   }
 
+  get isOpen(): boolean { return this.db.isOpen; }
   close(): void { this.db.close(); }
   transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -68,6 +69,10 @@ export class Store {
   }
   setSetting(key: string, value: unknown): void {
     this.run('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));
+  }
+
+  settingsLike(pattern: string): Array<[key: string, value: unknown]> {
+    return this.all('SELECT key,value FROM settings WHERE key GLOB ?', pattern).map(row => [String(row.key), decode<unknown>(row.value)]);
   }
 
   mentionMapping(handle: string): MentionTargets { return this.setting<MentionTargets>(`mention:x:${normalizeXHandle(handle)}`, {}); }
@@ -408,7 +413,12 @@ export class Store {
   finishStep(jobId: string, key: string, ref: RemoteRef): void { this.run("UPDATE steps SET state='succeeded',result=? WHERE job_id=? AND step_key=?", JSON.stringify(ref), jobId, key); }
   rejectStep(jobId: string, key: string): void { this.run("UPDATE steps SET state='rejected' WHERE job_id=? AND step_key=?", jobId, key); }
   discardStartedSteps(jobId: string): number { return Number(this.run("UPDATE steps SET state='rejected' WHERE job_id=? AND state='started'", jobId).changes); }
-  hasPreviewReceipt(jobId: string): boolean { return Boolean(this.get("SELECT 1 FROM steps WHERE job_id=? AND result LIKE '%preview:%' LIMIT 1", jobId)); }
+  hasPreviewReceipt(jobId: string): boolean { return Boolean(this.get("SELECT 1 FROM steps WHERE job_id=? AND json_extract(result,'$.id') LIKE 'preview:%' LIMIT 1", jobId)); }
+  /** Whether anything was ever really sent, so that this is not just a preview's record. */
+  hasRealReceipt(destination?: Destination): boolean {
+    return Boolean(this.get(`SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id
+      WHERE json_extract(s.result,'$.id') NOT LIKE 'preview:%' AND (? IS NULL OR j.destination=? AND j.kind='publish') LIMIT 1`, destination ?? null, destination ?? null));
+  }
 
   /**
    * Whether a post is a copy this program made. `pending` means a delivery to that platform is in flight right now, so the

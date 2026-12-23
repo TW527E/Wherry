@@ -15,13 +15,20 @@ const retryDue = (attempts: number, retryAfter: number | undefined, now: string)
 /** Sends what is due, one job at a time, and records every step so nothing goes out twice. */
 export class Worker {
   private stopping = false;
+  private signingIn = false;
   private active?: Promise<number>;
   /** The current time on the clock `run` was given: a run can last minutes, and a wait counts from the answer that asked for it. */
   private clock: () => string = () => new Date().toISOString();
   constructor(readonly engine: Engine, readonly publishers: Map<Destination, Publisher>) {}
   async stop(): Promise<void> { this.stopping = true; await this.active; }
+  /** The web and Telegram controls can also start deliveries outside the scheduled cycle. */
+  async duringLogin<T>(task: () => Promise<T>): Promise<T> {
+    this.signingIn = true;
+    try { await this.active; return await task(); }
+    finally { this.signingIn = false; }
+  }
   run(now: string = new Date().toISOString()): Promise<number> {
-    if (this.stopping) return Promise.resolve(0);
+    if (this.stopping || this.signingIn) return Promise.resolve(0);
     if (this.active) return this.active;
     const began = Date.now();
     this.clock = () => new Date(Date.parse(now) + Date.now() - began).toISOString();
@@ -42,11 +49,7 @@ export class Worker {
         continue;
       }
       const publisher = this.publishers.get(job.destination);
-      if (!publisher || (job.kind === 'publish' && !this.engine.config.destinations.includes(job.destination))) {
-        store.updateJob(job.id, 'failed', `No ${job.destination} publisher is configured for this destination`);
-        store.event('error', `No publisher configured for ${job.destination}`, job.id);
-        continue;
-      }
+      if (this.disabled(job) || !publisher) continue;
       if (job.kind === 'retract') { if (store.claimJob(job.id) && await this.retract(job, publisher, now)) count++; continue; }
       if (this.calledOff(job)) { store.updateJob(job.id, 'cancelled', CALLED_OFF); continue; }
       if (job.kind === 'ops' && !['open', 'review'].includes(store.getBatch(job.aggregateId)?.state ?? '')) { store.updateJob(job.id, 'cancelled', 'already_decided'); continue; }
@@ -56,12 +59,14 @@ export class Worker {
       const requeued = (): boolean => store.getJob(job.id)?.state !== 'running';
       try {
         let parts = await this.engine.parts(job, now);
+        if (!requeued() && this.disabled(job)) continue;
         if (job.kind === 'publish' && this.takeEditsIn(job, publisher, parts)) parts = await this.engine.parts(job, now);
         if (job.kind === 'publish' && !requeued() && !await this.remove(job, publisher, store.staleCopies(job.id), 'a post edited on X', now)) continue;
         let root: RemoteRef | undefined, parent: RemoteRef | undefined;
         let interrupted = false, updated = 0, sent = 0;
         for (const part of parts) {
           if (requeued()) { interrupted = true; break; }
+          if (this.disabled(job)) { interrupted = true; break; }
           if (this.stopping) { store.updateJob(job.id, 'pending', undefined, now); interrupted = true; break; }
           if (this.calledOff(job)) { store.updateJob(job.id, 'cancelled', CALLED_OFF); interrupted = true; break; }
           if (['publish', 'reminder'].includes(job.kind) && store.setting('paused', false)) { store.requeueJob(job.id, now); interrupted = true; break; }
@@ -162,6 +167,13 @@ export class Worker {
     this.engine.store.event('error', `X refused an automatic post; nothing else is posted to X until ${until}`);
   }
 
+  private disabled(job: Job): boolean {
+    if (this.publishers.has(job.destination) && (job.kind !== 'publish' || this.engine.config.destinations.includes(job.destination))) return false;
+    this.engine.store.updateJob(job.id, 'failed', `No ${job.destination} publisher is configured for this destination`);
+    this.engine.store.event('error', `No publisher configured for ${job.destination}`, job.id);
+    return true;
+  }
+
   private calledOff(job: Job): boolean {
     const batch = this.engine.store.getBatch(job.aggregateId);
     return job.kind === 'publish' ? batch?.state !== 'sealed' : job.kind === 'reminder' && batch !== undefined && batch.state !== 'sealed';
@@ -210,6 +222,7 @@ export class Worker {
     return await this.attempt(job, `remove a copy of ${what}`, async () => {
       if (copies.length && !publisher.retract) throw new Error(`${job.destination} cannot delete posts`);
       for (const copy of copies) {
+        if (this.disabled(job)) return false;
         if (job.kind === 'publish' && store.setting('paused', false)) { store.requeueJob(job.id, now); return false; }
         await publisher.retract!(copy.ref);
         store.retractStep(copy.jobId, copy.key);

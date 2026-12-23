@@ -29,17 +29,20 @@ export async function receiveSessionUpload(message: TelegramUpdateMessage, conte
   }
 }
 
-export async function installSessionUpload({ file, note }: SessionUpload, context: { config: AppConfig; telegram: TelegramClient; store: Store }, stopping: boolean): Promise<void> {
+export async function installSessionUpload({ file, note }: SessionUpload, context: { config: AppConfig; telegram: TelegramClient; store: Store }, stopping: boolean): Promise<boolean> {
   try {
     if (stopping) throw new Error('服務正在停止，請在重新啟動後再上傳一次');
     const result = await installSession(context.config.x, file);
     context.store.setSetting('x:session_state', result.authenticated ? 'authenticated' : 'error');
+    if (result.authenticated) context.store.setSetting('x:session_handle', context.config.x.handle);
     context.store.event('info', `X session uploaded via Telegram for @${file.handle || context.config.x.handle}; authenticated=${result.authenticated}; messageDeleted=${note.startsWith('已刪除')}`);
     await context.telegram.sendPlain(result.authenticated
       ? `✅ X session 已安裝並驗證成功，之後的檢查就能讀到你的推文了。${note}`
       : `⚠️ session 已安裝，但驗證時仍看到登入/驗證畫面（cookie 可能過期或被要求重新驗證，請在本機重新 login 後再匯出）。${note}`, 'private');
+    return result.authenticated;
   } catch (error) {
     context.store.event('error', `X session upload failed: ${safeError(error)}`);
     await context.telegram.sendPlain(`session 安裝失敗：${safeError(error)}。${note}`, 'private').catch(() => undefined);
+    return false;
   }
 }

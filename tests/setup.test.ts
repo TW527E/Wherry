@@ -4,6 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseEnv } from 'node:util';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { currentConfig, gather, persist } from '../src/settings.js';
 import { readConfigFile } from '../src/config-file.js';
 import { loadConfig } from '../src/config.js';
 import { openTerminal, pendingSetup, setup } from '../src/setup.js';
@@ -22,8 +25,9 @@ function owner(answers: Array<[RegExp, string]>) {
   return {
     said, hidden, left,
     say: (text: string) => { said.push(text); },
-    ask: async (secret = false) => {
-      const question = said.at(-1)!, next = left.shift();
+    ask: async (question: string, secret = false) => {
+      said.push(question);
+      const next = left.shift();
       assert.ok(next && next[0].test(question), `unexpected question: ${question}`);
       if (secret) hidden.push(question);
       return next[1];
@@ -234,13 +238,27 @@ test('setup never writes through a stale symlink or replaces a linked or read-on
 test('a hidden answer cannot be recalled at the next visible prompt', async () => {
   const terminal = openTerminal();
   try {
-    const hidden = terminal.ask(true);
+    const hidden = terminal.ask('secret?', true);
     process.stdin.emit('data', Buffer.from('hidden-text\x15only-a-test\r'));
     assert.equal(await hidden, 'only-a-test');
-    const visible = terminal.ask();
+    const visible = terminal.ask('visible?');
     process.stdin.emit('data', Buffer.from('\x1b[A\x19\r'));
     assert.equal(await visible, '');
   } finally { terminal.close(); }
+});
+
+test('the terminal stops showing what is typed before a password is asked for', async t => {
+  const order: string[] = [], stdin = process.stdin as { setRawMode?: unknown }, before = stdin.setRawMode, write = process.stdout.write.bind(process.stdout);
+  stdin.setRawMode = (on: boolean) => { order.push(on ? 'hidden' : 'shown'); return process.stdin; };
+  t.after(() => { if (before) stdin.setRawMode = before; else delete stdin.setRawMode; });
+  const spy = t.mock.method(process.stdout, 'write', ((text: string) => String(text).includes('the password?') ? (order.push('question'), true) : write(text)) as typeof process.stdout.write);
+  const terminal = openTerminal();
+  try {
+    const answer = terminal.ask('the password?', true);
+    process.stdin.emit('data', Buffer.from('only-a-test\r'));
+    assert.equal(await answer, 'only-a-test');
+  } finally { terminal.close(); spy.mock.restore(); }
+  assert.deepEqual(order, ['hidden', 'question', 'shown']);
 });
 
 test('after saying no to every platform setup has no more questions', async t => {
@@ -270,4 +288,72 @@ test('turning off one destination does not opt into another by default', async t
   const env = { ...quiet, BLUESKY_ENABLED: undefined, SHARKEY_ENABLED: 'true', SHARKEY_USERNAME: 'alice', SHARKEY_URL: 'https://example.invalid', SHARKEY_TOKEN: 'offline', VIDEO_ENABLED: 'false', SOURCES: 'sharkey' };
   await setup(owner([[/Bluesky 嗎/, 'n'], [/同步到哪些平台/, '']]), { env, all: true });
   assert.deepEqual(loadConfig(env, readConfigFile({})).destinations, []);
+});
+
+test('changing a site in setup cannot reuse the previous token', async t => {
+  inside(t, { 'wherry.toml': '[sharkey]\nurl="https://one.example"\nusername="me"\ntoken="old-token"\n' });
+  const env = { ...quiet, SHARKEY_ENABLED: 'true', VIDEO_ENABLED: 'false', SOURCES: 'sharkey', DESTINATIONS: '' };
+  const terminal = owner([[/Sharkey 網站/, 'https://two.example'], [/帳號/, 'me'], [/權杖/, ''], [/權杖/, 'replacement']]);
+  await setup(terminal, { env, all: true });
+  assert.equal(saved().sharkey.token, 'replacement');
+  await assert.rejects(setup(owner([[/Sharkey 網站/, 'https://three.example']]), { env: { ...env, SHARKEY_TOKEN: 'locked' }, all: true }), /SHARKEY_TOKEN/);
+});
+
+test('echo stays disabled during validation and a pasted second line does not appear in a visible prompt', async t => {
+  const stdin = process.stdin as { setRawMode?: unknown }, before = stdin.setRawMode;
+  let raw = false;
+  stdin.setRawMode = (on: boolean) => { raw = on; return process.stdin; };
+  t.after(() => { if (before) stdin.setRawMode = before; else delete stdin.setRawMode; });
+  const spy = t.mock.method(process.stdout, 'write', () => true);
+  const terminal = openTerminal();
+  try {
+    const answer = terminal.ask('continue?');
+    process.stdin.emit('data', Buffer.from('y\rtest-early\r'));
+    assert.equal(await answer, 'y');
+    assert.equal(raw, true);
+    process.stdin.emit('data', Buffer.from('test-early\r'));
+    const secret = terminal.ask('token?', true);
+    process.stdin.emit('data', Buffer.from('only-a-test\r'));
+    assert.equal(await secret, 'only-a-test');
+    assert.equal(raw, true);
+    assert.ok(!spy.mock.calls.some(call => String(call.arguments[0]).includes('test-early')));
+  } finally { terminal.close(); spy.mock.restore(); }
+  assert.equal(raw, false);
+});
+
+test('a crash between file replacements cannot pair the old password with the new website', t => {
+  inside(t, { '.env': 'ARGON_APP_PASSWORD=old\n', 'wherry.toml': '[argon]\nurl="https://one.example"\nusername="me"\n' });
+  const settings = gather({});
+  settings.values.set('ARGON_URL', 'https://two.example');
+  settings.values.set('ARGON_APP_PASSWORD', 'new');
+  const observed: string[] = [];
+  const record = () => { const { argon } = currentConfig({}).config; observed.push(argon.baseUrl + '/' + argon.appPassword); };
+  const rename = fs.renameSync, remove = fs.rmSync;
+  const moved = t.mock.method(fs, 'renameSync', (a, b) => { rename(a, b); record(); });
+  const removed = t.mock.method(fs, 'rmSync', (a, opts) => { remove(a, opts); record(); });
+  syncBuiltinESMExports();
+  try { persist(settings); }
+  finally { moved.mock.restore(); removed.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(observed.length >= 3);
+  assert.ok(observed.every(value => ['https://one.example/old', 'https://two.example/new'].includes(value)), observed.join(', '));
+  assert.equal(observed.at(-1), 'https://two.example/new');
+});
+
+test('abandoned private staging files do not block a retry or get overwritten', t => {
+  inside(t, { 'wherry.toml.new': 'interrupted', 'wherry.toml': 'poll_seconds = 60\n' });
+  const settings = gather({});
+  settings.values.set('POLL_SECONDS', '90');
+  persist(settings);
+  assert.equal(saved().pollSeconds, 90);
+  assert.equal(readFileSync('wherry.toml.new', 'utf8'), 'interrupted');
+  assert.equal(statSync('wherry.toml.bak').mode & 0o777, 0o600);
+});
+
+test('a .env added while answering questions cannot silently override the answer', t => {
+  inside(t);
+  const settings = gather({});
+  settings.values.set('APP_MODE', 'preview');
+  writeFileSync('.env', 'APP_MODE=live\n');
+  assert.throws(() => persist(settings), /changed/);
+  assert.equal(existsSync('wherry.toml'), false);
 });

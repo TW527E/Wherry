@@ -39,6 +39,7 @@ export class Engine {
   }
 
   // Reading
+  startSources(...args: Parameters<Intake['startSources']>) { return this.intake.startSources(...args); }
   ingest(...args: Parameters<Intake['ingest']>) { return this.intake.ingest(...args); }
   dropVanished(...args: Parameters<Deletions['dropVanished']>) { return this.deletions.dropVanished(...args); }
   retractDeleted(...args: Parameters<Deletions['retractDeleted']>) { return this.deletions.retractDeleted(...args); }

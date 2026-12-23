@@ -37,7 +37,14 @@ const sentMedia = (part: PublishPart): Pick<RemoteRef, 'media'> => part.media.le
   ? { media: part.media.map(item => ({ sha256: item.sha256, ...(isSensitiveContent(part) ? { sensitive: true } : {}) })) } : {};
 
 const button = (b: InlineButton) => b.url ? { text: b.text, url: b.url } : { text: b.text, callback_data: b.data };
-const columnKeyboard = (buttons: InlineButton[]) => ({ inline_keyboard: buttons.map(b => [button(b)]) });
+/** Each entry is a row of its own; a list of buttons shares one. */
+export type ButtonRows = Array<InlineButton | InlineButton[]>;
+const keyboard = (rows: ButtonRows) => ({ inline_keyboard: rows.map(row => [row].flat().map(button)) });
+
+/** What the bot needs in a channel, and what its owner needs there to grant it. Telegram adds the bot when one is picked. */
+const CHANNEL_RIGHTS = { is_anonymous: false, can_manage_chat: true, can_delete_messages: false, can_manage_video_chats: false, can_restrict_members: false, can_promote_members: false,
+  can_change_info: false, can_invite_users: false, can_post_stories: false, can_edit_stories: false, can_delete_stories: false, can_post_messages: true };
+export const PICK_CHANNEL = '選擇頻道', CANCEL = '取消';
 
 export class TelegramClient implements Publisher {
   readonly destination = 'telegram' as const;
@@ -49,9 +56,9 @@ export class TelegramClient implements Publisher {
     return value;
   }
   private endpoint(method: string): string { return `https://api.telegram.org/bot${this.config.token}/${method}`; }
-  private async call<T>(method: string, body: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+  private async call<T>(method: string, body: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
     const response = await requestJson(this.transport, this.endpoint(method), {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), maxBytes: 2_000_000, timeoutMs,
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), maxBytes: 2_000_000, timeoutMs, ...(signal ? { signal } : {}),
     }, `Telegram ${method}`, true) as TelegramResponse<T>;
     if (response.ok !== true || response.result === undefined) throw schemaError(`Telegram ${method}`, true);
     return response.result;
@@ -152,23 +159,23 @@ export class TelegramClient implements Publisher {
     return ref;
   }
 
-  async sendPlain(text: string, audience: TelegramAudience = 'private', buttons: InlineButton[] = []): Promise<RemoteRef> {
+  async sendPlain(text: string, audience: TelegramAudience = 'private', buttons: ButtonRows = []): Promise<RemoteRef> {
     const chatId = this.chat(audience);
     const messageIds: number[] = [];
     for (const chunk of splitText(text, { utf16: MAX_TEXT })) {
       const entities = Array.from(chunk.matchAll(COPYABLE_COMMAND), m => ({ type: 'code', offset: m.index, length: m[0].length }));
       const result = await this.call<TelegramMessage>('sendMessage', {
         chat_id: chatId, text: chunk, link_preview_options: { is_disabled: true },
-        ...(entities.length ? { entities } : {}), ...(buttons.length ? { reply_markup: columnKeyboard(buttons) } : {}),
+        ...(entities.length ? { entities } : {}), ...(buttons.length ? { reply_markup: keyboard(buttons) } : {}),
       });
       messageIds.push(result.message_id);
     }
     return { id: String(messageIds[0]), messageIds, chatId };
   }
 
-  async editMessageText(chatId: string, messageId: number, text: string, buttons: InlineButton[] = []): Promise<void> {
+  async editMessageText(chatId: string, messageId: number, text: string, buttons: ButtonRows = []): Promise<void> {
     try {
-      await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text, link_preview_options: { is_disabled: true }, reply_markup: columnKeyboard(buttons) });
+      await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text, link_preview_options: { is_disabled: true }, reply_markup: keyboard(buttons) });
     } catch (error) { if (!nothingToEdit(error)) throw error; }
   }
 
@@ -176,12 +183,34 @@ export class TelegramClient implements Publisher {
     await this.call('answerCallbackQuery', { callback_query_id: callbackQueryId, ...(text ? { text } : {}) }).catch(() => undefined);
   }
 
-  async getUpdates(offset?: number): Promise<Array<{ update_id: number; message?: TelegramUpdateMessage; channel_post?: TelegramChannelPost; callback_query?: TelegramCallbackQuery }>> {
-    const LONG_POLL = 25;
+  /** Ask for the channel with a button under the text field, or put that button away again. */
+  async askForChannel(text: string, requestId = 1): Promise<void> {
+    const pick = { request_id: requestId, chat_is_channel: true, bot_administrator_rights: CHANNEL_RIGHTS, user_administrator_rights: { ...CHANNEL_RIGHTS, can_promote_members: true } };
+    await this.call('sendMessage', { chat_id: this.chat('private'), text, reply_markup: { keyboard: [[{ text: PICK_CHANNEL, request_chat: pick }], [{ text: CANCEL }]], resize_keyboard: true, one_time_keyboard: true } });
+  }
+  async putKeyboardAway(text: string): Promise<void> {
+    await this.call('sendMessage', { chat_id: this.chat('private'), text, reply_markup: { remove_keyboard: true } });
+  }
+
+  /** The name of a channel this bot can post to. */
+  async channelName(chatId: string): Promise<string> {
+    const member = await this.call<{ status?: string; can_post_messages?: boolean }>('getChatMember', { chat_id: chatId, user_id: Number(this.config.token.split(':')[0]) });
+    if (member.status !== 'administrator' || !member.can_post_messages) throw new PlatformError('The bot is not an administrator allowed to post in that channel', { code: 'NotAdministrator' });
+    const { title } = await this.call<{ title?: string }>('getChat', { chat_id: chatId });
+    return title || chatId;
+  }
+
+  async botName(): Promise<string> {
+    const { username } = await this.call<{ username?: string }>('getMe', {});
+    if (!username) throw schemaError('Telegram getMe');
+    return username;
+  }
+
+  async getUpdates(offset?: number, signal?: AbortSignal, LONG_POLL = 25): Promise<Array<{ update_id: number; message?: TelegramUpdateMessage; channel_post?: TelegramChannelPost; callback_query?: TelegramCallbackQuery }>> {
     // HTTP timeout must exceed Telegram's long-poll window so idle polls are not aborted.
     const updates: unknown = await this.call('getUpdates', {
       timeout: LONG_POLL, limit: 100, allowed_updates: ['message', 'callback_query', 'channel_post'], ...(offset === undefined ? {} : { offset }),
-    }, (LONG_POLL + 10) * 1000);
+    }, (LONG_POLL + 10) * 1000, signal);
     if (!Array.isArray(updates)) throw schemaError('Telegram getUpdates', true);
     return updates;
   }
@@ -209,12 +238,15 @@ export class TelegramClient implements Publisher {
 export interface TelegramDocument { file_id: string; file_name?: string; file_size?: number; mime_type?: string }
 export interface TelegramUpdateMessage {
   message_id: number;
+  forward_origin?: unknown;
   chat: { id: number | string; type: string };
   from?: { id: number };
   text?: string;
   caption?: string;
   document?: TelegramDocument;
   reply_to_message?: { message_id: number };
+  /** The owner picked a channel with the button. */
+  chat_shared?: { request_id: number; chat_id: number };
 }
 export interface TelegramFile { file_id: string; file_size?: number; mime_type?: string; width?: number; height?: number; duration?: number }
 export interface TelegramChannelPost {

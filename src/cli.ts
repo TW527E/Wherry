@@ -2,12 +2,15 @@
 import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { readFile, writeFile, chmod } from 'node:fs/promises';
-import { loadConfig, type AppConfig } from './config.js';
-import { readConfigFile, readDotenv, type ConfigFile } from './config-file.js';
+import type { AppConfig } from './config.js';
+import { readDotenv, type ConfigFile } from './config-file.js';
 import { DATABASE_VERSION } from './migrations.js';
-import { confirm, openTerminal, pendingSetup, setup, type Pending } from './setup.js';
+import { botReady, pairBot } from './pairing.js';
+import { serve, startOver } from './service.js';
+import { currentConfig } from './settings.js';
+import { confirm, openTerminal, pendingSetup, setup, type Pending, type Terminal } from './setup.js';
 import { Store } from './store.js';
-import { createRuntime, createWeb } from './app.js';
+import { createRuntime } from './app.js';
 import { safeError } from './errors.js';
 import { resolveBrowserPlan, verifyBrowserPlan } from './platforms/browser.js';
 import { loginInteractive, exportSession, installSession } from './platforms/x.js';
@@ -17,7 +20,9 @@ import type { Destination } from './types.js';
 const usage = `wherry — keeps your posts in sync across platforms
 
 Usage:
-  wherry setup [--all]         Move .env into wherry.toml and ask about settings you have not decided on (--all: every one)
+  wherry setup [--telegram | --all]
+                               Move .env into wherry.toml and ask about settings you have not decided on
+                               (--telegram: only connect the bot, and do the rest in its chat; --all: ask everything again)
   wherry serve                 Run the scheduler, worker and Web UI
   wherry once                  Run one collect + seal + publish cycle
   wherry status                Print jobs, batches and recent events
@@ -40,38 +45,32 @@ async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const command = argv[0];
   if (!command || command === 'help' || command === '--help' || command === '-h') { console.log(usage); return 0; }
-  // Before .env joins the environment: setup may move it away.
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  // The environment proper, before .env joins it: setup and the bot may move that away.
+  const env = { ...process.env }, interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  let start = command === 'serve';
   if (command === 'setup') {
     if (!interactive) throw new Error('setup asks questions, so run it in a terminal');
     const terminal = openTerminal();
-    try { await setup(terminal, { all: argv.includes('--all') }); } finally { terminal.close(); }
-    return 0;
+    try {
+      start = await guide(terminal, env, argv.includes('--telegram') ? 'telegram' : argv.includes('--all') ? 'all' : undefined)
+        && await confirm(terminal, '現在就啟動服務嗎？啟動後，設定選單會出現在你和機器人的對話裡。', true);
+    } finally { terminal.close(); }
+    if (!start) return 0;
   }
-  const pending: Pending = command === 'serve' || command === 'doctor' ? pendingSetup() : { questions: [], convertible: 0 };
-  if (command === 'serve' && (pending.questions.length || pending.convertible)) await offerSetup(pending, interactive);
+  const pending: Pending = command === 'serve' || command === 'doctor' ? pendingSetup(env) : { questions: [], convertible: 0 };
+  if (command === 'serve' && (pending.questions.length || pending.convertible) && !botReady(env)) await offerSetup(pending, interactive, env);
   for (const [key, value] of Object.entries(readDotenv().values)) if (value !== undefined) process.env[key] ??= value;
-  const file = readConfigFile(), config = loadConfig(process.env, file);
+  if (start) { await serve(env); return 0; }
+  const { config, file } = currentConfig(env);
   if (command === 'status' || command === 'doctor') {
     const store = new Store(config.databasePath);
     try { if (command === 'status') printStatus(store, config); else printDoctor(store, config, pending, file); } finally { store.close(); }
     return 0;
   }
+  startOver(config);
   const runtime = createRuntime(config);
   try {
     switch (command) {
-      case 'serve': {
-        const app = await createWeb(runtime);
-        await app.listen({ host: config.host, port: config.port });
-        runtime.store.event('info', `Service started in ${config.mode} mode on ${config.host}:${config.port}`);
-        console.log(`wherry listening on http://${config.host}:${config.port} (mode=${config.mode})`);
-        if (config.mode !== 'live') console.log('preview mode: no remote publication is performed');
-        runtime.start();
-        void runtime.once().catch(error => runtime.store.event('error', `Startup cycle failed: ${safeError(error)}`));
-        await new Promise<void>(resolve => { process.once('SIGINT', resolve); process.once('SIGTERM', resolve); });
-        await app.close();
-        return 0;
-      }
       case 'once': await runtime.once(); printStatus(runtime.store, config); return 0;
       case 'scan': await runtime.scan(); printStatus(runtime.store, config); return 0;
       case 'publish': {
@@ -113,10 +112,12 @@ async function main(): Promise<number> {
         return 0;
       }
       case 'login': {
-        if (!config.x.enabled) throw new Error('X_ENABLED is false; enable X before logging in');
+        if (!config.x.handle) throw new Error('X_ENABLED is false; enable X, or at least set X_HANDLE, before logging in');
         const rl = createInterface({ input: process.stdin, output: process.stdout });
         try {
           const result = await loginInteractive(config.x, { waitForEnter: async () => { await rl.question('登入完成後按 Enter 繼續…'); }, log: console.log });
+          runtime.store.setSetting('x:session_state', result.authenticated ? 'authenticated' : 'error');
+          if (result.authenticated) runtime.store.setSetting('x:session_handle', config.x.handle);
           console.log(result.authenticated ? `登入成功，session 已存到 ${config.x.profileDir}。之後 scan/serve 就能讀到你的推文了。`
             : result.account ? `登入的是 @${result.account}，不是設定的 @${config.x.handle}。請登出後改用正確帳號重跑 login。`
             : '看起來仍未通過登入（偵測到登入或驗證畫面）。請重跑 login 並確認完成登入後再按 Enter。');
@@ -124,7 +125,7 @@ async function main(): Promise<number> {
         } finally { rl.close(); }
       }
       case 'export-session': {
-        if (!config.x.enabled) throw new Error('X_ENABLED is false; nothing to export');
+        if (!config.x.handle) throw new Error('X_ENABLED is false; enable X, or at least set X_HANDLE, before exporting');
         const file = await exportSession(config.x);
         await writeFile(config.x.sessionFile, JSON.stringify(file), { encoding: 'utf8', mode: 0o600 });
         await chmod(config.x.sessionFile, 0o600);
@@ -134,8 +135,10 @@ async function main(): Promise<number> {
         return 0;
       }
       case 'import-session': {
-        if (!config.x.enabled) throw new Error('X_ENABLED is false; enable X before importing');
+        if (!config.x.handle) throw new Error('X_ENABLED is false; enable X, or at least set X_HANDLE, before importing');
         const result = await installSession(config.x, parseSessionFile(await readFile(config.x.sessionFile)));
+        runtime.store.setSetting('x:session_state', result.authenticated ? 'authenticated' : 'error');
+        if (result.authenticated) runtime.store.setSetting('x:session_handle', config.x.handle);
         console.log(result.authenticated ? `session 已安裝到 ${config.x.profileDir} 並驗證成功。`
           : result.account ? `session 已安裝，但登入的是 @${result.account}，不是設定的 @${config.x.handle}。請用正確帳號重新 login 後再匯出。`
           : 'session 已安裝，但驗證時仍看到登入/驗證畫面；可能已過期，請在本機重新 login 後再匯出。');
@@ -153,13 +156,23 @@ function toolStatus(path: string): string {
   catch { return `problem — cannot run ${path}`; }
 }
 
-async function offerSetup({ questions, convertible }: Pending, interactive: boolean): Promise<void> {
+/** Returns whether the rest of the setup is waiting in Telegram. */
+async function guide(terminal: Terminal, env: NodeJS.ProcessEnv, choice?: 'telegram' | 'all', agreed = false): Promise<boolean> {
+  const fresh = !choice && !botReady(env) && pendingSetup(env).questions.includes('TELEGRAM_ENABLED');
+  if (choice === 'telegram' || (fresh && await confirm(terminal, '要用 Telegram 機器人來設定嗎？這裡只要接好機器人，其他的都在 Telegram 裡按按鈕完成。選 n 就在這裡逐題回答。', true))) {
+    return pairBot(terminal, env);
+  }
+  await setup(terminal, { env, all: choice === 'all', agreed });
+  return false;
+}
+
+async function offerSetup({ questions, convertible }: Pending, interactive: boolean, env: NodeJS.ProcessEnv): Promise<void> {
   const open = questions.length ? `有還沒決定的設定：${questions.join('、')}。` : '';
   // A service has nobody to ask, and keeping .env is fine there.
   if (!interactive) { if (open) console.log(`${open}執行 setup 可以逐項設定。`); return; }
   const terminal = openTerminal();
   try {
-    if (await confirm(terminal, `${open}${convertible ? '.env 可以自動搬進 wherry.toml。' : ''}現在設定嗎？選 n 就照目前的設定啟動。`, true)) await setup(terminal, { agreed: true });
+    if (await confirm(terminal, `${open}${convertible ? '.env 可以自動搬進 wherry.toml。' : ''}現在設定嗎？選 n 就照目前的設定啟動。`, true)) await guide(terminal, env, undefined, true);
   } finally { terminal.close(); }
 }
 

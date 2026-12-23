@@ -1,4 +1,5 @@
 import type { AppConfig } from '../config.js';
+import { PLATFORM_NAMES } from '../labels.js';
 import { Store } from '../store.js';
 import type { Batch, Destination, SourcePlatform, SourcePost, StoredPost } from '../types.js';
 import { holdIsApprovable, unsupportedReason } from './rules.js';
@@ -74,6 +75,11 @@ export class Batches {
   holdThread(batchId: string, reason: string): void {
     for (const member of this.members(batchId)) if (member.classification === 'collecting') this.store.updatePost(member.key, 'mirror_review', member.reason);
     this.store.updateBatch(batchId, 'review', reason);
+  }
+
+  dropSource(batch: Batch): void {
+    this.callOff(batch, 'ignored', 'source_turned_off');
+    this.store.event('info', `${PLATFORM_NAMES[batch.platform]} batch dropped: posts from there are no longer synced`, batch.id);
   }
 
   callOff(batch: Batch, state: 'mirror' | 'ignored', reason: string): void {

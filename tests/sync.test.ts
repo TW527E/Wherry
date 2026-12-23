@@ -356,3 +356,85 @@ test('an X refusal while deleting a copy also stops new X posts', async t => {
   assert.equal(w.to('x').length, 1);
   assert.ok(w.store.jobs().some(job => job.error === 'x_refused'));
 });
+
+test('turning a source off stops the posts still waiting from there, and no others', async t => {
+  const w = world(t);
+  await w.cycle(0);
+  w.when(10);
+  const off = w.post('bluesky', 'written a moment too late'), stays = w.post('sharkey', 'still synced');
+  await w.cycle(20);
+  w.config.sources = w.config.sources.filter(source => source !== 'bluesky');
+  await w.cycle(300);
+  assert.deepEqual([w.store.getPost('bluesky', off.id)?.reason, w.store.getPost('sharkey', stays.id)?.classification], ['source_turned_off', 'ready']);
+  assert.equal(w.sent.filter(s => s.part.text.includes('too late')).length, 0);
+  assert.equal(w.sent.filter(s => s.part.text.includes('still synced')).length, 4);
+  assert.equal(readableEvent(w.store.events(50).find(e => /batch dropped/.test(e.message))!.message), '你關掉了 Bluesky 的接收，還沒發出的貼文不發了');
+});
+
+test('a source that is turned on again starts from that moment, but an outage is caught up with', async t => {
+  const w = world(t);
+  w.engine.startSources(at(0));
+  await w.cycle(0);
+  w.config.sources = w.config.sources.filter(source => source !== 'argon');
+  w.engine.startSources(at(10));
+  w.when(20);
+  const between = w.post('argon', 'only for my blog');
+  w.config.sources = [...w.config.sources, 'argon'];
+  w.engine.startSources(at(1000));
+  w.when(1010);
+  const after = w.post('argon', 'for everyone');
+  await w.cycle(1020);
+  assert.equal(w.store.getPost('argon', between.id)?.classification, 'baseline');
+  assert.equal(w.store.getPost('argon', after.id)?.classification, 'collecting');
+
+  w.when(2000);
+  const down = w.post('bluesky', 'while the service was down');
+  w.engine.startSources(at(3000));
+  await w.cycle(3010);
+  assert.equal(w.store.getPost('bluesky', down.id)?.classification, 'collecting', 'restarting is not turning on');
+});
+
+test('turning off a destination between thread parts stops at the last receipt', async t => {
+  const w = world(t);
+  w.engine.schedule({ text: 'first', thread: [{ text: 'second' }], destinations: ['telegram'], dueAt: at(1) }, at(0));
+  w.onDelivery(async () => { w.config.destinations = []; });
+  await w.cycle(2);
+  assert.equal(w.sent.length, 1);
+  const job = w.store.jobs()[0]!;
+  assert.equal(job.state, 'failed');
+  w.config.destinations = ['telegram'];
+  w.engine.action('retry', job.id, at(3));
+  await w.cycle(4);
+  assert.deepEqual(w.sent.map(s => s.part.text), ['first', 'second']);
+});
+
+test('turning a source on before its first successful read keeps new posts', async t => {
+  const w = world(t, { SOURCES: 'x' });
+  w.engine.startSources(at(0));
+  w.when(1); w.post('argon', 'before');
+  w.config.sources.push('argon');
+  w.engine.startSources(at(2));
+  w.when(3); const post = w.post('argon', 'after');
+  await w.cycle(4);
+  assert.equal(w.store.getPost('argon', post.id)?.classification, 'collecting');
+});
+
+test('an interactive login waits for deliveries started by a control and holds new ones', async t => {
+  const w = world(t);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), signedIn = Promise.withResolvers<void>();
+  w.engine.schedule({ text: 'first', dueAt: at(0), destinations: ['x'] }, at(0));
+  w.onDelivery(async () => { entered.resolve(); await release.promise; });
+  const sending = w.worker.run(at(1));
+  await entered.promise;
+  let signingIn = false;
+  const login = w.worker.duringLogin(async () => { signingIn = true; await signedIn.promise; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(signingIn, false);
+  release.resolve();
+  await sending;
+  assert.equal(signingIn, true);
+  w.engine.schedule({ text: 'next', dueAt: at(2), destinations: ['x'] }, at(2));
+  assert.equal(await w.worker.run(at(3)), 0);
+  signedIn.resolve(); await login;
+  assert.equal(await w.worker.run(at(4)), 1);
+});

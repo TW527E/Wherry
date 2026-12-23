@@ -74,7 +74,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, file?: ConfigFi
     return found;
   };
   const platforms = (name: string, fallback = ''): Destination[] => {
-    const list = name === 'DESTINATIONS' ? read(name, 'list') ?? '' : text(name, fallback, 'list');
+    // An empty list in the file means none. An empty SOURCES in the environment has always meant the default.
+    const list = name === 'DESTINATIONS' ? read(name, 'list') ?? '' : read(name, 'list') || (file?.settings.get(name)?.list ? file.settings.get(name)!.value : text(name, fallback, 'list'));
     return [...new Set(list.split(',').map(s => s.trim()).filter(Boolean).map(value => choice(name, value, PLATFORMS)))];
   };
   const dataDir = resolve(text('DATA_DIR', 'data'));

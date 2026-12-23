@@ -76,7 +76,7 @@ export class TelegramChannel implements Collector {
       this.store.setSetting(INBOX, this.store.setting<Received[]>(INBOX, []).filter(item => !collected.has(item.post.message_id)));
       for (const item of inbox) if (collected.has(item.post.message_id)) this.downloads.delete(String(item.post.message_id));
     }
-    if (this.config.mode !== 'live') warnings.push('Telegram posts are only received in live mode');
+    if (this.config.mode !== 'live' && !this.store.setting(POLLED, '')) warnings.push('Telegram posts only arrive while the service runs');
     const seen = [this.store.setting<string>(POLLED, ''), ...inbox.map(item => item.at)].sort().at(-1)!;
     return { platform: 'telegram', accountId: this.config.telegram.publicChatId, posts, fetchedAt: seen || new Date(now).toISOString(), complete: true, warnings };
   }

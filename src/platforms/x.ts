@@ -10,7 +10,7 @@ import { object, PlatformError, positiveInteger } from './parse.js';
 import { isPageData, liveState, readPageTweets, reportsMissing, type PageTweet } from './x-page-data.js';
 import { resolveBrowserPlan, verifyBrowserPlan } from './browser.js';
 import { allowedHosts, guardRoutes } from './x-guard.js';
-import { createPost, deletePost } from './x-publish.js';
+import { createPost, deletePost, shownAccounts } from './x-publish.js';
 import { buildSessionFile, type SessionFile, type StorageState } from './session.js';
 
 export type TweetFacts = Omit<SourcePost, 'createdAt'> & { createdAt?: string };
@@ -189,8 +189,9 @@ async function sessionAuthenticated(page: Page, handle: string): Promise<Session
   const switcher = page.locator('[data-testid="SideNav_AccountSwitcher_Button"]');
   const authenticated = await switcher.waitFor({ state: 'visible', timeout: 15_000 }).then(() => true, () => false);
   if (!authenticated) return { authenticated };
-  const account = (await switcher.innerText({ timeout: 5_000 }).catch(() => '')).match(/@([A-Za-z0-9_]{1,15})\b/)?.[1];
-  return account && account.toLowerCase() !== handle.toLowerCase() ? { authenticated: false, account } : { authenticated: true };
+  const shown = await shownAccounts(switcher);
+  const account = shown.find(name => name.toLowerCase() !== handle.toLowerCase());
+  return shown.length && !account ? { authenticated: true } : { authenticated: false, account };
 }
 
 /** Reads the owner's X account through a signed-in browser and, when X_PUBLISH is on, posts to it the same way. */
@@ -624,7 +625,7 @@ export function exportSession(config: AppConfig['x']): Promise<SessionFile> {
 }
 
 export async function installSession(config: AppConfig['x'], file: SessionFile): Promise<SessionCheck> {
-  if (!config.enabled) throw new Error('X_ENABLED is false; enable X before importing');
+  if (!config.handle) throw new Error('X_ENABLED is false; enable X, or at least set X_HANDLE, before importing');
   if (file.handle && file.handle.toLowerCase() !== config.handle.toLowerCase()) throw new Error('Session belongs to a different configured X handle');
   return withContext(config, true, async context => {
     await context.addCookies(file.state.cookies);

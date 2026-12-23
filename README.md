@@ -2,7 +2,7 @@
 
 # Wherry
 
-個人跨平台同步工具：在 X、Bluesky、dvd.chat（Sharkey）、Telegram 頻道或 WordPress Argon 主題的說說發一則，其他平台就各出現一份。哪些平台當來源（`SOURCES`）、發到哪些平台（`DESTINATIONS`）由你決定；預設只從 X 同步出去，**不會自動發到 X**。
+個人跨平台同步工具：在 X、Bluesky、dvd.chat（Sharkey）、Telegram 頻道或 WordPress Argon 主題的說說發一則，其他平台就各出現一份。每個平台各有兩個開關：📥 接收（把那裡的新貼文同步出去）和 📤 發送（把其他平台的新貼文發過去），在 Telegram 機器人裡按一下就能切換。**自動發到 X 預設關閉**。
 
 - 設定與維運：[`docs/configuration.md`](docs/configuration.md)
 - systemd 部署：[`deploy/README.md`](deploy/README.md)
@@ -42,12 +42,9 @@
 <a id="any-to-any"></a>
 ## 互相同步
 
-```env
-SOURCES=x,bluesky,sharkey,telegram,argon
-DESTINATIONS=bluesky,sharkey,telegram,argon
-```
+打開 📥 接收的平台上，你自己的新貼文會同步到打開 📤 發送的平台裡**除了原平台以外**的每一個。程式發出去的副本不會再被當成新貼文。
 
-列在 `SOURCES` 的平台上，你自己的新貼文會同步到 `DESTINATIONS` 裡**除了原平台以外**的每個平台。程式發出去的副本不會再被當成新貼文。`SOURCES` 不設就是只有 `x`，和以前一樣。
+兩個開關在 Telegram 機器人的 `/settings` 裡（[說明](#settings-menu)），也可以寫在設定檔：接收是 `SOURCES`，發送是 `DESTINATIONS`。`SOURCES` 不設就是只有 `x`，和以前一樣。
 
 | 來源 | 讀取方式 | 刪原文會刪副本 | 編輯會更新副本 |
 |---|---|---|---|
@@ -56,8 +53,9 @@ DESTINATIONS=bluesky,sharkey,telegram,argon
 | Argon 說說 | WordPress REST API | ✓ | 只有還沒發出前 |
 | Telegram 頻道 | bot 收到的頻道貼文 | ✗（Telegram 不通知 bot） | ✗ |
 
-- **第一次開啟來源**：開啟前就有的貼文只記錄、不同步。
-- **Telegram 頻道**：需要 `live`、`TELEGRAM_POLL_COMMANDS=true`，而且 bot 是頻道管理員。只收得到開啟之後的貼文；超過 20 MB 的檔案 bot 拿不到，會保留並通知你。
+- **打開接收**：從打開那一刻起的新貼文才同步，之前的不會。關掉再打開也一樣，關著的期間發的不會補。服務只是重新啟動、開關沒變的話，會接著補讀。
+- **關掉接收**時會丟棄還在收集的批次。等你決定或已經排入發送佇列的批次會保留。
+- **Telegram 頻道**：公開或私人頻道都可以，只要機器人是頻道管理員，而且 `TELEGRAM_POLL_COMMANDS=true`（用 `setup` 接機器人時會自動打開）。只收得到打開之後的貼文；超過 20 MB 的檔案 bot 拿不到，會保留並通知你。
 - **不同步**：回覆別人、轉貼、非公開、X 以外的投票，規則和 X 相同。
 - **@提及**：別的平台上同名的可能是另一個人，所以只有 `/map` 對應過的人才會 tag，其他寫成不會 tag 到人的形式。
 - **同一則你自己手動貼了兩個平台**：認得出來就視為同一則，只補其他平台；不確定的會先問你。
@@ -98,18 +96,23 @@ X 官方 Automation Rules 明文禁止 `scripting the X website`，並寫明**�
 
 ```bash
 npm install
-npm run verify            # 型別檢查 + 測試 + 建置
-npm run cli -- setup      # 逐題問你要用哪些平台，產生 wherry.toml
-npm run cli -- doctor     # 檢查設定與實際偵測到的瀏覽器
-npm run cli -- login      # 啟用 X 時才需要，開瀏覽器手動登入一次
-npm run cli -- serve      # 啟動排程、worker 與網頁介面
+npm run cli -- setup      # 先接好 Telegram 機器人，其他設定都在機器人裡完成
 ```
 
-**啟用 X 時才需要 `login`**：X 讀取靠一個持久化瀏覽器 profile。`login` 用你選的瀏覽器開可見視窗，你手動登入（含兩步驟驗證）後回終端機按 Enter，session 就存進 `X_PROFILE_DIR`，之後 `scan`／`serve` 都以無頭模式重用。沒登入的話會撞到登入牆、讀不到任何推文（`scan` 會回報 session 未登入）。
+`setup` 第一題會問要不要用 Telegram 機器人來設定。按 Enter 之後：
 
-**先用 preview 確認行為**：預設 `APP_MODE=preview` 時，讀取、分類、組批次照常執行（讀 X 是唯讀的），只有「發布」換成 stub 不對外送出。在網頁按「立刻檢查」就能看到偵測到哪些推文、預計發什麼。確認無誤再改 `live`。**改 `live` 時請換一個新的 `DATA_DIR`**：preview 的工作已記為 `succeeded`，沿用同一個資料目錄不會把它們補發到真實平台。
+1. 在 Telegram 找 [@BotFather](https://t.me/BotFather) 傳 `/newbot`，把它給你的 token 貼進終端機（不會顯示在畫面上）。
+2. 用自己的 Telegram 打開終端機顯示的連結，按「開始」。連結裡有一次性的代碼，傳代碼的人會成為唯一能操作這個機器人的人。
+3. 回終端機按 Enter 啟動服務，機器人就會傳來設定選單。按一下想打開的開關，它會問你需要的帳號和密碼，確認登得進去才打開。
+4. 一開始是**預覽模式**：照常讀取和分類，但不會真的發文。在網頁 `http://127.0.0.1:3000` 按「立刻檢查」，或傳 `/sync`，就能看到偵測到哪些貼文、預計發到哪裡。
+5. 沒問題就按選單裡的「🚀 開始正式發布」。預覽期間看到的貼文不會補發。
 
-- Telegram 的對外發文、互動提醒、錯誤轉發**只在 `live` 送出**。指令與 session 上傳另需 `TELEGRAM_POLL_COMMANDS=true`。
+之後用 `npm run cli -- serve` 啟動。不想用機器人的話，第一題選 n，就會在終端機逐題問你。
+
+**X 需要登入一次**：X 靠登入過的瀏覽器讀取。在選單打開 X 時，如果執行 Wherry 的電腦有螢幕，機器人可以直接在那台電腦上打開瀏覽器讓你登入；沒有螢幕的伺服器就把[登入檔](#x-to-server)傳給機器人。也可以停止服務後自己執行 `npm run cli -- login`，手動登入（含兩步驟驗證）後回終端機按 Enter。
+
+- **從純預覽手動改成 `live` 時，請換一個新的 `DATA_DIR`**。選單的「開始正式發布」會自動把預覽紀錄另存成 `crosspost.preview-<時間>.sqlite`，再開一份新紀錄。如果原本就有實際送出的紀錄，選單會沿用原資料庫，還在等待的工作會真的送出。
+- 預覽模式下，機器人只會回應設定選單和指令；頻道發文、互動提醒、錯誤轉發**只在 `live` 送出**。
 - 網頁介面預設只綁 `127.0.0.1:3000`。沒設 `WEB_TOKEN` 時只接受 `Host` 為 `127.0.0.1`／`localhost`／`[::1]` 的請求（擋 DNS rebinding）。綁其他位址時 `WEB_TOKEN` 必須至少 32 字元；設了 token 後，**所有 `/api/*`（讀取也算）**都要帶 `Authorization: Bearer <token>`，只有頁面本身與 `/healthz` 不需要。遠端存取請用 SSH 通道：`ssh -L 3000:127.0.0.1:3000 user@host`。
 
 ---
@@ -117,19 +120,35 @@ npm run cli -- serve      # 啟動排程、worker 與網頁介面
 <a id="config"></a>
 ## 設定重點
 
-`npm run cli -- setup` 會逐題問你，並寫進 `wherry.toml`：
+設定都存在 `wherry.toml`，有三種改法：
 
+<a id="settings-menu"></a>
+**1. Telegram 機器人的 `/settings`**（最方便，改完自動生效，不必重新啟動）
+
+- 每個平台一排兩個開關，分別控制 📥 接收和 📤 發送。缺少帳號時會逐項詢問。X 先存帳號名，登入後才打開。兩個都關掉會停用該平台，Telegram 機器人和環境變數指定啟用的平台除外。
+- 「🔧 帳號與其他設定」可以改帳號、密碼、署名、檢查間隔、影片和各種上限。
+- 選頻道只要按「選擇頻道」，Telegram 會順便把機器人加成管理員。
+- 在密碼問題下直接傳送答案，機器人會嘗試刪除那則訊息。若刪除失敗，請自己刪除。Telegram 的伺服器仍然看得到你傳的內容，不能接受就改用終端機的 `setup`。
+- 只聽擁有者在私聊的操作。換網站或帳號時一定要重新輸入密碼，就算有人拿到你的 Telegram，也沒辦法把存著的密碼送去別的網站。
+- 資料目錄、瀏覽器、連接埠、`WEB_TOKEN`、機器人自己的 token 和擁有者不能在這裡改，要改檔案。
+- 標 🔒 的設定寫在環境變數裡，只能在那裡改。
+
+**2. 終端機的 `npm run cli -- setup`**
+
+- `setup --telegram` 只接機器人；接過了、想換一個機器人時也用這個。
 - 已經有 `.env` 時，先把裡面的設定自動搬過去，原檔備份為 `.env.bak`。
 - 只問還沒決定過的設定，所以更新程式後再跑一次，就只會看到新增的。`setup --all` 會全部重問，並以現在的值當預設。
-- 在終端機執行 `serve` 時，如果有還沒決定的設定，或 `.env` 還沒搬，會先問你要不要設定；選 n 就照原樣啟動。背景服務不會停下來問，只在日誌提醒。
+- 還沒接好機器人時，在終端機執行 `serve`，如果有還沒決定的設定或 `.env` 還沒搬，會先問你要不要設定。背景服務不會停下來問。
 
-自己寫也可以。設定寫在 `wherry.toml`、`.env` 或環境變數都行，同一個設定以環境變數優先，其次是 `.env`。下表用環境變數的名稱；在 `wherry.toml` 裡，`X_HANDLE` 就是 `[x]` 底下的 `handle`，`POLL_SECONDS` 就是最上層的 `poll_seconds`（[規則](docs/configuration.md#loading)）。
+**3. 自己寫檔案**
+
+設定寫在 `wherry.toml`、`.env` 或環境變數都行，同一個設定以環境變數優先，其次是 `.env`。下表用環境變數的名稱；在 `wherry.toml` 裡，`X_HANDLE` 就是 `[x]` 底下的 `handle`，`POLL_SECONDS` 就是最上層的 `poll_seconds`（[規則](docs/configuration.md#loading)）。
 
 | 變數 | 說明 |
 |---|---|
 | `APP_MODE` | `preview` 用 stub publisher；`live` 才真的發布 |
-| `SOURCES` | 從哪些平台同步出去，預設 `x`；可填 `x,bluesky,sharkey,telegram,argon`（[互相同步](#any-to-any)） |
-| `DESTINATIONS` | 要同步過去的平台，例如 `bluesky,sharkey,telegram` |
+| `SOURCES` | 📥 接收：從哪些平台同步出去，預設 `x`；可填 `x,bluesky,sharkey,telegram,argon`（[互相同步](#any-to-any)） |
+| `DESTINATIONS` | 📤 發送：要同步過去的平台，例如 `bluesky,sharkey,telegram` |
 | `X_ENABLED` / `X_HANDLE` | 啟用 X 讀取 |
 | `X_PUBLISH` / `X_PUBLISH_DAILY_LIMIT` | 允許自動發到 X，以及一天的上限；預設關閉，[有停權風險](#x-policy) |
 | `X_BROWSER` | `auto`（依序找系統 Chrome → Edge → Chromium）、`chrome`、`msedge`、`chromium`、`path`（用 `CHROMIUM_PATH`） |
@@ -141,7 +160,7 @@ npm run cli -- serve      # 啟動排程、worker 與網頁介面
 | `TELEGRAM_PUBLIC_CHAT_ID` | 對外同步的頻道，一律用數字 ID，不是 @username |
 | `TELEGRAM_PRIVATE_CHAT_ID` | 你的私聊：互動提醒、錯誤告警、指令回覆、session 上傳 |
 | `TELEGRAM_OWNER_ID` | 唯一能下指令、按提醒按鈕、上傳 session 的使用者 |
-| `TELEGRAM_POLL_COMMANDS` | `true` 才處理指令與按鈕（僅 `live`） |
+| `TELEGRAM_POLL_COMMANDS` | `true` 才處理指令、設定選單與頻道貼文 |
 | `ARGON_*` | WordPress Argon 說說：網址、帳號與**應用程式密碼**；網站須先讓說說開放 REST API（[步驟](docs/configuration.md#argon)） |
 
 完整設定（用途與取得方式）見 [`docs/configuration.md`](docs/configuration.md)。
@@ -156,13 +175,13 @@ npm run cli -- serve      # 啟動排程、worker 與網頁介面
 ### CLI
 
 ```bash
-npm run cli -- setup                     # 把 .env 搬進 wherry.toml，並詢問還沒決定的設定；--all 全部重問
+npm run cli -- setup                     # 詢問還沒決定的設定；--telegram 只接機器人，--all 全部重問
 npm run cli -- serve                     # 常駐：輪詢、worker、網頁介面
 npm run cli -- once                      # 跑一輪：收集 → 收斂串文 → 發布
 npm run cli -- scan                      # 只收集，不發布
 npm run cli -- status                    # 列出 jobs、batches、近期事件
 npm run cli -- publish <batchId>         # 對已封存的批次補發布
-npm run cli -- schedule <ISO時間> <文字>   # 排程發布（不會排程 X 寫入）
+npm run cli -- schedule <ISO時間> <文字>   # 排到所有已開啟的發送平台，包含已開啟的 X
 npm run cli -- action <動作> <id>         # 見下表
 npm run cli -- backfill                  # 列出已同步、但還沒發到某些平台的推文
 npm run cli -- backfill <batchId> [平台,…] # 把這則補發到缺的平台（不寫平台＝全部缺的）
@@ -172,7 +191,7 @@ npm run cli -- export-session            # 匯出 X 登入到 X_SESSION_FILE
 npm run cli -- import-session            # 安裝 X_SESSION_FILE 的登入
 ```
 
-`setup`、`status` 與 `doctor` 在服務執行中也能用（改完設定要重新啟動服務）。資料庫需要升級時，請先停止服務再執行 `status` 或 `doctor`。其他命令需要獨占資料目錄，請先停止服務。
+一般的 `setup`、`status` 與 `doctor` 在服務執行中也能用。重新配對同一個機器人前，請先停止正在輪詢它的服務。用 `setup` 改完要重新啟動服務，在 Telegram 改的會自動生效。資料庫需要升級時，請先停止服務再執行 `status` 或 `doctor`。其他命令需要獨占資料目錄，請先停止服務。
 
 `action` 的動作與 Telegram 指令對應同一套操作：
 
@@ -190,17 +209,18 @@ npm run cli -- import-session            # 安裝 X_SESSION_FILE 的登入
 <a id="backfill"></a>
 ### 補發到新平台
 
-在 `DESTINATIONS` 加了新平台後，之前的推文不會自己跑過去。網頁介面的「補發到新平台」列出已經成功同步到至少一個平台、但還沒發到某些平台的貼文（原文已刪除、仍待審核、或曾在該平台嘗試過的不算）。勾選要補的（可用上方的平台勾選只補其中幾個），按「補發」後會從**最舊的**開始依序發出，讓被引用的推文先到。說說與 Bluesky 會標上原推文的時間（Bluesky 會顯示為回溯日期的貼文）；dvd.chat 與 Telegram 沒辦法回溯，會以補發當下的時間出現。
+打開新平台的 📤 發送後，之前的推文不會自己跑過去。網頁介面的「補發到新平台」列出已經成功同步到至少一個平台、但還沒發到某些平台的貼文（原文已刪除、仍待審核、或曾在該平台嘗試過的不算）。勾選要補的（可用上方的平台勾選只補其中幾個），按「補發」後會從**最舊的**開始依序發出，讓被引用的推文先到。說說與 Bluesky 會標上原推文的時間（Bluesky 會顯示為回溯日期的貼文）；dvd.chat 與 Telegram 沒辦法回溯，會以補發當下的時間出現。
 
 補發只建立新平台的發布工作，已經發過的平台不會重發；發失敗時和一般工作一樣在「需要處理」裡重試。
 
 <a id="telegram"></a>
 ### Telegram
 
-指令只接受 `TELEGRAM_OWNER_ID` 在私聊下達，且需 `live` + `TELEGRAM_POLL_COMMANDS=true`。除上表外：
+指令只接受 `TELEGRAM_OWNER_ID` 在私聊下達，且需 `TELEGRAM_POLL_COMMANDS=true`；預覽模式也能用。除上表外：
 
 | 指令 | 作用 |
 |---|---|
+| `/settings` | [設定選單](#settings-menu)：每個平台的接收與發送開關、帳號、預覽或正式發布 |
 | `/status` | 模式、X session 狀態、任務與近期事件 |
 | `/sync` | 立即檢查一次 |
 | `/pending` | 列出等待處理的批次、X 提醒、Telegram 刪除失敗與尚未發出的排程（排程可用 `/skip <id>` 取消） |
@@ -344,13 +364,16 @@ sudo bash deploy/install.sh install
 **Docker**：容器內需設 `HOST=0.0.0.0` 與 32 字元以上的 `WEB_TOKEN`、資料目錄要讓 UID 10001 可寫，細節見 [Docker 部署](docs/configuration.md#docker)。
 
 ```bash
-cp .env.example .env && vi .env
-docker compose up -d --build
+cp .env.example .env && vi .env        # 只要改 HOST 和 WEB_TOKEN
+docker compose build
+docker compose run --rm bridge node dist/cli.js setup --telegram   # 接好機器人；最後問要不要啟動時選 n
+docker compose up -d
 docker compose logs -f bridge
 ```
 
 收到 SIGTERM 後程式會停止新輪詢、等現有工作與瀏覽器收尾、釋放資料目錄鎖再退出。
 
+<a id="x-to-server"></a>
 ### 把 X 登入帶到伺服器
 
 VPS 通常開不了可見瀏覽器，所以**在本機登入、匯出 session 再帶過去**。session 檔等同你的 X 登入憑證，請當密碼保管。
@@ -369,7 +392,7 @@ scp data/x-session.json user@host:/path/to/data/x-session.json
 npm run cli -- import-session
 ```
 
-**方式 B — Telegram 上傳（方便，但有取捨）**：在 bot 私聊先傳 `/session`，五分鐘內上傳 `x-session.json`（或在檔案說明填 `/session`）。伺服器在 `live` 且啟用指令輪詢時會驗證（格式、有效 cookie、≤256KB）、安裝並嘗試刪除該訊息。只接受 owner 本人在私聊上傳；沒下指令也沒填說明的檔案不會安裝。
+**方式 B — Telegram 上傳（方便，但有取捨）**：在 bot 私聊先傳 `/session`，五分鐘內上傳 `x-session.json`（或在檔案說明填 `/session`）。在 `/settings` 打開 X 時也會請你上傳，那時直接傳檔案就好。伺服器會驗證（格式、有效 cookie、≤256KB）、安裝並嘗試刪除該訊息。只接受 owner 本人在私聊上傳；沒下指令也沒填說明的檔案不會安裝。
 > 經 Telegram 傳輸代表 Telegram 伺服器與持有 bot token 者理論上能看到內容。不能接受就用方式 A。
 
 session 過期或被要求重新驗證時，重跑本機 `login` + `export-session` 再傳一次。權限與安全細節見 [X 登入與 session 安全](docs/configuration.md#x-session)。

@@ -11,6 +11,8 @@ export class Intake {
 
   ingest(value: unknown, now: string = new Date().toISOString()): { added: number; baseline: boolean } {
     const snapshot = snapshotSchema.parse(value) as SourceSnapshot;
+    // A scan started before the switch must not consume new posts as manual copies.
+    if (!this.config.sources.includes(snapshot.platform) && this.store.setting<string[]>('synced_sources', []).includes(snapshot.platform)) return { added: 0, baseline: false };
     if (!snapshot.complete && !snapshot.watermark) throw new Error(`Incomplete ${snapshot.platform} snapshot; checkpoint unchanged${snapshot.warnings.length ? ` (${snapshot.warnings.join('; ')})` : ''}`);
     if (Date.parse(snapshot.fetchedAt) > Date.parse(now) + 60_000) throw new Error('Snapshot clock is in the future');
     if (snapshot.posts.some(p => p.platform !== snapshot.platform || (!p.repost && p.authorId.toLowerCase() !== snapshot.accountId.toLowerCase()))) {
@@ -61,6 +63,21 @@ export class Intake {
       const newest = sorted.at(-1)?.createdAt ?? '(none)';
       this.store.event('info', `${snapshot.platform}: ${added} new records from ${snapshot.posts.length} collected${baselineAt ? '' : ' (baseline only)'}; newest=${newest} baseline=${baselineAt ?? snapshot.fetchedAt}${snapshot.warnings.length ? ` — ${snapshot.warnings.join('; ')}` : ''}`);
       return { added, baseline: !baselineAt };
+    });
+  }
+
+  /** A platform whose posts start being synced does so from now on: what was posted there while it was off is not sent out late. */
+  startSources(now: string = new Date().toISOString(), config = this.config): void {
+    const active = config.sources.filter(platform => config[platform].enabled);
+    this.store.transaction(() => {
+      const before = this.store.setting<string[] | undefined>('synced_sources', undefined);
+      for (const platform of before ? active.filter(platform => !before.includes(platform)) : []) {
+        this.store.setSetting(`baseline:${platform}`, now);
+      }
+      for (const batch of this.store.openBatches()) {
+        if (batch.platform !== 'local' && !active.includes(batch.platform)) this.batches.dropSource(batch);
+      }
+      this.store.setSetting('synced_sources', active);
     });
   }
 

@@ -27,6 +27,10 @@ export class Sealing {
     const hourAgo = new Date(Date.parse(now) - HOUR_MS).toISOString();
     let budget = this.config.sources.length > 1 ? MAX_SYNCED_PER_HOUR - this.store.syncedBatchesSince(hourAgo) : Infinity;
     for (const batch of this.store.openBatches()) {
+      if (batch.platform !== 'local' && !this.config.sources.includes(batch.platform)) {
+        this.store.transaction(() => this.batches.dropSource(batch));
+        continue;
+      }
       if (batch.settleAt > now) continue;
       if (budget <= 0) {
         if (this.store.setting<string>('sync_burst_alerted_at', '') < hourAgo) {

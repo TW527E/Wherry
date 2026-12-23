@@ -15,13 +15,15 @@ import { Store } from './store.js';
 import { TELEGRAM_COMMANDS, handleCommand, parseCommand } from './telegram-commands.js';
 import { handleCallback, handleReminderReply, handleReviewReply, isOwnerPrivateMessage, TelegramNotifications } from './telegram-notifications.js';
 import { installSessionUpload, receiveSessionUpload } from './telegram-session.js';
+import type { PanelContext, SettingsPanel } from './telegram-settings.js';
 import type { Collector, Destination, Publisher } from './types.js';
 
 export { createWeb } from './web.js';
 
 export type Runtime = ReturnType<typeof createRuntime>;
 
-export function createRuntime(config: AppConfig) {
+/** `panel` is the settings menu; with it the bot also answers in preview mode. */
+export function createRuntime(config: AppConfig, panel?: SettingsPanel) {
   const store = new Store(config.databasePath);
   const transport = new SafeHttp();
   const collectors: Collector[] = [];
@@ -61,6 +63,7 @@ export function createRuntime(config: AppConfig) {
   let releaseLock: () => void;
   try { releaseLock = store.acquireRuntimeLock(); } catch (error) { store.close(); throw error; }
   store.recoverInterrupted();
+  engine.startSources();
 
   // Two serial lanes keep quick owner commands responsive behind long collect/publish cycles; SQLite guards cross-lane safety.
   const heavy = new SerialWork();
@@ -69,8 +72,18 @@ export function createRuntime(config: AppConfig) {
   const notifications = notifCtx ? new TelegramNotifications(notifCtx) : undefined;
   const timers = new Set<NodeJS.Timeout>();
   const shutdown = new AbortController();
+  const listening = Boolean(telegram) && config.telegram.pollCommands && (live || Boolean(panel));
   let stopped = false, started = false, pollFailures = 0;
+  /** Another instance has the bot. */
+  let yielded = false;
   let cycle: Promise<void> | undefined, commands: Promise<void> | undefined, stopping: Promise<void> | undefined, menu: Promise<void> | undefined, deadlines: Promise<void> | undefined;
+
+  const exclusive = <T>(task: () => Promise<T>): Promise<T> => heavy.run(() => worker.duringLogin(async () => {
+    if (stopped) throw new Error('服務正在停止，請在重新啟動後再試一次');
+    for (const c of collectors) if (c.platform === 'x') await c.close?.();
+    return task();
+  }));
+  const panelCtx: PanelContext | undefined = notifCtx && { ...notifCtx, exclusive, stopping: shutdown.signal };
 
   const runCycle = (publish: boolean): Promise<void> => {
     if (stopped) return Promise.resolve();
@@ -86,23 +99,33 @@ export function createRuntime(config: AppConfig) {
   const once = (): Promise<void> => runCycle(true);
 
   const commandCycle = (): Promise<void> => {
-    if (!live || !telegram || !notifCtx || !config.telegram.pollCommands || stopped) return Promise.resolve();
+    if (!listening || !telegram || !notifCtx || !panelCtx || stopped) return Promise.resolve();
     return commands ??= (async () => {
-      const updates = await telegram.getUpdates(store.setting<number>('telegram:update_offset', 0) || undefined);
+      const updates = await new Promise<Awaited<ReturnType<TelegramClient['getUpdates']>>>((resolve, reject) => {
+        const giveUp = (): void => resolve([]);
+        shutdown.signal.addEventListener('abort', giveUp, { once: true });
+        telegram.getUpdates(store.setting<number>('telegram:update_offset', 0) || undefined, shutdown.signal).then(resolve, reject)
+          .finally(() => shutdown.signal.removeEventListener('abort', giveUp));
+      });
+      if (stopped) return;
       if (pollFailures) store.event('info', `Telegram command polling recovered after ${pollFailures} failures`);
       pollFailures = 0;
       for (const update of updates) {
         if (stopped) break;
         // Keep the offset unchanged if saving this one-shot update fails.
-        if (update.channel_post) channel?.receive(update.channel_post);
+        if (update.channel_post) {
+          const next = panel?.pending ?? config;
+          if (next.sources.includes('telegram')) (channel ?? new TelegramChannel(next, telegram, store)).receive(update.channel_post);
+        }
         try {
           if (update.callback_query) {
-            await control.run(() => handleCallback(update.callback_query!, notifCtx));
+            await control.run(() => panel?.owns(update.callback_query!) ? panel.press(update.callback_query!, panelCtx) : handleCallback(update.callback_query!, notifCtx));
           } else {
             const message = update.message;
             if (!message || !isOwnerPrivateMessage(message, config)) continue;
             const text = (message.text || '').trim();
             const command = parseCommand(text);
+            if (panel && await control.run(() => panel.receive(message, panelCtx))) continue;
             if (message.document) {
               const armed = store.setting<number>('telegram:session_until', 0) > Date.now();
               store.setSetting('telegram:session_until', 0);
@@ -111,9 +134,9 @@ export function createRuntime(config: AppConfig) {
                 if (upload) {
                   // Installing replaces the browser profile, so it waits behind any running scan on the heavy lane.
                   if (cycle) await telegram.sendPlain('已收到登入檔，等目前這次檢查結束就安裝；完成後會再通知你。', 'private').catch(() => undefined);
-                  void heavy.run(async () => {
-                    if (!stopped) for (const c of collectors) if (c.platform === 'x') await c.close?.();
-                    await installSessionUpload(upload, notifCtx, stopped);
+                  void exclusive(async () => {
+                    const current = panel?.pending ?? config;
+                    if (await installSessionUpload(upload, { ...notifCtx, config: current }, stopped)) await panel?.finishXSwitch(panelCtx);
                   }).catch(error => { store.event('error', `X session upload failed: ${safeError(error)}`); });
                 }
               } else await telegram.sendPlain('檔案未安裝。請先 /session 或在檔案說明填 /session；若是登入憑證，請自行刪除未處理的檔案訊息。', 'private');
@@ -123,6 +146,8 @@ export function createRuntime(config: AppConfig) {
             if (command === '/session') {
               store.setSetting('telegram:session_until', Date.now() + 5 * 60_000);
               await telegram.sendPlain('請於五分鐘內在下一則訊息上傳 x-session.json。安裝後會嘗試刪除檔案訊息；傳送 /help 可取消。', 'private');
+            } else if (panel && (command === '/settings' || (command === '/start' && panel.untouched(config)))) {
+              await control.run(() => panel.open(panelCtx));
             } else if (command === '/sync') {
               void once();
               await telegram.sendPlain('已開始一次收集與佇列檢查（背景執行）；完成後結果請看 /status。', 'private');
@@ -144,7 +169,11 @@ export function createRuntime(config: AppConfig) {
       }
       if (!stopped) channel?.polled();
     })().catch(error => {
-      if (!pollFailures++) store.event('warn', `Telegram command polling failed: ${safeError(error)}`);
+      if (!live && (error as { status?: number }).status === 409) {
+        // Taking turns with a live instance would lose it updates.
+        if (!yielded) store.event('warn', 'Another program is using this Telegram bot, so this preview leaves it alone');
+        yielded = true;
+      } else if (!pollFailures++) store.event('warn', `Telegram command polling failed: ${safeError(error)}`);
     }).finally(async () => { try { await notifications?.flush(); } finally { commands = undefined; } });
   };
 
@@ -173,12 +202,22 @@ export function createRuntime(config: AppConfig) {
     void maintain().catch(error => { if (!stopped) store.event('warn', `Housekeeping failed: ${safeError(error)}`); });
     every(86_400_000, maintain);
     if (live && telegram) every(15_000, () => notifications!.flush());
-    if (live && telegram && config.telegram.pollCommands) {
+    if (listening && telegram) {
+      const botId = /^(\d+):/.exec(config.telegram.token)?.[1];
+      if (botId && store.setting('telegram:bot_id', '') !== botId) store.transaction(() => {
+        if (store.setting('telegram:bot_id', '')) {
+          store.setSetting('telegram:update_offset', 0);
+          store.setSetting('telegram:session_until', 0);
+          store.setSetting('settings:greeted', false);
+        }
+        store.setSetting('telegram:bot_id', botId);
+      });
+      if (panel && panelCtx) void control.run(() => panel.started(panelCtx)).catch(error => { store.event('warn', `The settings menu could not be sent: ${safeError(error)}`); });
       menu = telegram.setMyCommands(TELEGRAM_COMMANDS.map(({ command, description }) => ({ command, description })))
         .catch(error => { store.event('error', `Telegram setMyCommands failed: ${safeError(error)}`); });
       // Long-poll loop: re-arm only after each getUpdates settles, with exponential back-off on failure.
       const pollLoop = (): void => {
-        if (stopped) return;
+        if (stopped || yielded) return;
         void commandCycle().catch(error => { store.event('error', `Background task failed: ${safeError(error)}`); })
           .finally(() => {
             if (stopped) return;
@@ -195,6 +234,8 @@ export function createRuntime(config: AppConfig) {
     config, store, engine, worker, collectors, publishers, telegram, transport, start, once,
     scan: () => runCycle(false),
     scanning: () => Boolean(cycle),
+    /** Resolves when nothing is being read or sent. */
+    idle: () => heavy.idle(),
     stop: () => {
       if (stopping) return stopping;
       stopped = true;

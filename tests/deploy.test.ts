@@ -61,3 +61,10 @@ test('the Docker build context excludes settings, backups and runtime state but 
   assert.ok(!ignored.includes('wherry.example.toml'));
   assert.match(readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8'), /^COPY package.json wherry\.example\.toml /m);
 });
+
+test('the pairing instructions stop a competing poller first and use the actual service paths', () => {
+  const result = invoke('SERVICE_NAME=personal; SERVICE_GROUP=bridge; NODE_BIN=/usr/bin/node; PREFIX=/opt/bridge; print_next_steps');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /stop personal\.service[\s\S]*--working-directory=\/opt\/bridge \/usr\/bin\/node dist\/cli\.js setup --telegram[\s\S]*restart personal\.service/);
+  assert.doesNotMatch(result.stdout, /X_HANDLE=</);
+});

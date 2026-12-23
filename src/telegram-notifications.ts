@@ -100,8 +100,9 @@ function reminderText(reminder: Reminder, store: Store): string {
   return `${state}\n\n${label}`;
 }
 
-export const isOwnerPrivateMessage = (message: { chat: { id: string | number; type: string }; from?: { id: number } }, config: AppConfig): boolean =>
-  message.chat.type === 'private' && String(message.chat.id) === config.telegram.privateChatId && String(message.from?.id ?? '') === config.telegram.ownerId;
+export const isOwnerPrivateMessage = (message: { chat: { id: string | number; type: string }; from?: { id: number }; forward_origin?: unknown }, config: AppConfig): boolean =>
+  !message.forward_origin && message.chat.type === 'private' && String(message.chat.id) === config.telegram.privateChatId
+  && Boolean(message.from) && String(message.from?.id) === config.telegram.ownerId;
 
 const isPlainReply = (message: TelegramUpdateMessage, config: AppConfig): boolean =>
   Boolean(isOwnerPrivateMessage(message, config) && message.reply_to_message && !message.document && !message.text?.trim().startsWith('/'));
