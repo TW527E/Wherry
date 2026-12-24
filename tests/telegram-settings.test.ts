@@ -505,7 +505,7 @@ test('the preview stays in place until a new record is ready and never replaces 
 
 test('a real receipt takes precedence over a stale start_over marker', async t => {
   const c = chat(t, { toml: BOT.replace('destinations = []', 'destinations = ["telegram"]') });
-  c.runtime.engine.schedule({ text: 'already sent', dueAt: new Date().toISOString(), destinations: ['telegram'] });
+  c.runtime.engine.schedule({ text: 'already sent', dueAt: new Date(Date.now() + 60_000).toISOString(), destinations: ['telegram'] });
   const job = c.store.jobs().find(j => j.kind === 'publish')!;
   c.store.beginStep(job.id, 'part:0', {}, new Date().toISOString());
   c.store.finishStep(job.id, 'part:0', { id: '123' });
@@ -649,7 +649,7 @@ test('entering a password on an empty account page asks for the missing identity
 
 test('a send-only Telegram channel with real receipts cannot be exchanged underneath old posts', async t => {
   const c = chat(t, { toml: BOT.replace('destinations = []', 'destinations = ["telegram"]') + 'public_chat_id = "-10012"\n' });
-  c.runtime.engine.schedule({ text: 'posted', dueAt: new Date().toISOString(), destinations: ['telegram'] });
+  c.runtime.engine.schedule({ text: 'posted', dueAt: new Date(Date.now() + 60_000).toISOString(), destinations: ['telegram'] });
   const job = c.store.jobs().find(j => j.kind === 'publish')!;
   c.store.beginStep(job.id, 'part', {}, new Date().toISOString());
   c.store.finishStep(job.id, 'part', { id: '1', url: 'https://preview:443/post' });
