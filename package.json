@@ -2,6 +2,7 @@
   "name": "wherry",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Keeps one person's posts in sync across X, Bluesky, Sharkey, Telegram and WordPress",
   "engines": {
