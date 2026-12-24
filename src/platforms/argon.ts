@@ -1,10 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import type { AppConfig } from '../config.js';
 import { contentWarning, isSensitiveContent } from '../content-warning.js';
-import { load } from 'cheerio';
 import type { AnyNode } from 'domhandler';
 import type { Attachment, Collector, HttpOptions, PartSection, PreparedMedia, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, TextLink, Transport, XPostState } from '../types.js';
 import { argonSignature } from '../formats.js';
+import { findAll, parseHtml, removeAll } from '../html.js';
 import { QUOTE_MEDIA_MISSING } from '../labels.js';
 import { argonPostId, argonSource } from '../store.js';
 import { htmlEscape, htmlWithLinks } from '../text.js';
@@ -51,15 +51,15 @@ const BLOCKS = new Set(['p', 'div', 'figure', 'figcaption', 'blockquote', 'ul', 
 
 /** The words, links and media of a rendered 說說. */
 export function readShuoshuo(html: string): { text: string; attachments: Attachment[] } {
-  const $ = load(html, {}, false);
-  $('script, style, noscript').remove();
+  const root = parseHtml(html);
+  removeAll(root, 'script, style, noscript');
   const attachments: Attachment[] = [];
   let text = '';
   const walk = (nodes: AnyNode[]): void => {
     for (const node of nodes) {
       if (node.type === 'text') { text += node.data.replace(/\s+/g, ' '); continue; }
       if (node.type !== 'tag') continue;
-      const src = webUrl(node.attribs.src ?? $(node).find('source[src]').attr('src'));
+      const src = webUrl(node.attribs.src ?? findAll(node, 'source[src]')[0]?.attribs.src);
       if (node.name === 'br') text += '\n';
       else if (node.name === 'img') {
         // WordPress shows emoji as small pictures whose alt text is the character itself.
@@ -76,7 +76,7 @@ export function readShuoshuo(html: string): { text: string; attachments: Attachm
       else walk(node.children);
     }
   };
-  walk($.root().contents().toArray());
+  walk(root.children);
   return { text: text.replace(/[^\S\n]*\n[^\S\n]*/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), attachments };
 }
 

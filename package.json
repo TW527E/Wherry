@@ -2,6 +2,7 @@
   "name": "wherry",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Keeps one person's posts in sync across X, Bluesky, Sharkey, Telegram and WordPress",
   "engines": {
@@ -17,9 +18,13 @@
     "verify": "npm run check && npm test && npm run build"
   },
   "dependencies": {
-    "cheerio": "^1.1.2",
+    "css-select": "^7.0.0",
+    "domhandler": "^6.0.1",
+    "domutils": "^4.1.2",
     "fastify": "^5.6.2",
     "ipaddr.js": "^2.3.0",
+    "parse5": "^8.1.1",
+    "parse5-htmlparser2-tree-adapter": "^8.0.2",
     "playwright-core": "^1.56.1",
     "sharp": "^0.35.4",
     "smol-toml": "^1.9.1",
