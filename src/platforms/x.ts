@@ -1,7 +1,8 @@
 import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core';
-import { load } from 'cheerio';
 import type { AnyNode } from 'domhandler';
+import { textContent } from 'domutils';
 import type { AppConfig } from '../config.js';
+import { parseHtml, removeAll } from '../html.js';
 import { mapMentionText, type MentionText } from '../mentions.js';
 import type { Attachment, Collector, PollSnapshot, PublishContext, Publisher, PublishPart, RemoteRef, SourcePost, SourceSnapshot, TextMention, Transport, XPostState } from '../types.js';
 import { parseXPoll, X_POLL_SELECTOR } from './x-poll.js';
@@ -126,8 +127,8 @@ export function parseTweetFacts(input: {
 }
 
 export function parseTweetText(html: string): MentionText {
-  const $ = load(html, {}, false);
-  $('[hidden], [aria-hidden="true"], script, style, [data-testid="quoteTweet"], article').remove();
+  const root = parseHtml(html);
+  removeAll(root, '[hidden], [aria-hidden="true"], script, style, [data-testid="quoteTweet"], article');
   let text = '';
   const mentions: TextMention[] = [];
   const walk = (nodes: AnyNode[]): void => {
@@ -137,7 +138,7 @@ export function parseTweetText(html: string): MentionText {
       if (node.name === 'br') { text += '\n'; continue; }
       if (node.name === 'img') { text += node.attribs.alt || ''; continue; }
       if (node.name === 'a') {
-        const shown = $(node).text();
+        const shown = textContent(node);
         let url: URL | undefined;
         try { url = new URL(node.attribs.href || '', 'https://x.com'); } catch { /* keep as text */ }
         const handle = shown.match(/^@([A-Za-z0-9_]{1,15})$/)?.[1];
@@ -154,7 +155,7 @@ export function parseTweetText(html: string): MentionText {
       walk(node.children);
     }
   };
-  walk($.root().contents().toArray());
+  walk(root.children);
   return { text, mentions };
 }
 

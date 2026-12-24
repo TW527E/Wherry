@@ -71,6 +71,13 @@ test('X poll parsing keeps complete choices and fixed, explicitly estimated coun
   assert.deepEqual(sourcePostSchema.parse(source).pollData, poll);
 });
 
+test('an X poll is read from what the page shows, not from an unused <template>', () => {
+  const poll = '<div data-testid="cardPoll"><div role="radio">Yes</div><div role="radio">No</div></div>', at = '2026-12-24T00:00:00.000Z';
+  assert.deepEqual(parseXPoll(poll, at).pollData?.options, [{ text: 'Yes' }, { text: 'No' }]);
+  assert.deepEqual(parseXPoll(`<template>${poll}</template>`, at), { detected: false });
+  assert.deepEqual(parseXPoll(`<template>${poll}</template>${poll}`, at), parseXPoll(poll, at));
+});
+
 test('X results are parsed independently of bars, while quotes and incomplete widgets fail closed', () => {
   const result = parseXPoll(resultsHtml, instant);
   assert.deepEqual(result.pollData?.options, poll.options);
