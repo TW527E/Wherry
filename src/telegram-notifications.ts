@@ -1,10 +1,11 @@
 import type { AppConfig } from './config.js';
-import { Engine, Worker, safeError } from './engine.js';
+import type { Engine, Worker } from './engine.js';
+import { safeError } from './errors.js';
 import { Store } from './store.js';
 import { ago, PLATFORM_NAMES, readableEvent } from './labels.js';
 import { similarity } from './text.js';
 import { TelegramClient, type TelegramCallbackQuery, type TelegramUpdateMessage } from './platforms/telegram.js';
-import type { InlineButton, Job, Reminder, ReviewNotice } from './types.js';
+import type { InlineButton, Job, Reminder, ReviewNotice, SourcePlatform } from './types.js';
 
 export interface ReminderContext { config: AppConfig; telegram: TelegramClient; store: Store; engine: Engine; worker: Worker }
 
@@ -28,9 +29,12 @@ const excerpt = (text: string, length: number): string => {
   return chars.length > length ? `${chars.slice(0, length).join('')}…` : chars.join('') || '（無文字）';
 };
 
+const sourceOf = (notice: ReviewNotice, engine: Engine): SourcePlatform => engine.store.getBatch(notice.batchId)?.platform ?? 'x';
+const nameOf = (notice: ReviewNotice, engine: Engine): string => PLATFORM_NAMES[sourceOf(notice, engine)] ?? 'X';
+
 function reviewChoices(notice: ReviewNotice, engine: Engine, store: Store): ReturnType<Engine['mirrorCandidates']> {
   const text = store.batchPosts(notice.batchId).filter(p => p.classification !== 'deleted').map(p => p.post.text).join('\n');
-  const score = new Map(engine.mirrorCandidates().map(c => [c, similarity(c.text, text)]));
+  const score = new Map(engine.mirrorCandidates(undefined, sourceOf(notice, engine)).map(c => [c, similarity(c.text, text)]));
   const candidates = [...score.keys()].sort((a, b) => score.get(b)! - score.get(a)! || b.createdAt.localeCompare(a.createdAt));
   store.setSetting(`review_choices:${notice.batchId}`, candidates.slice(0, MAX_CHOICE_BUTTONS).map(c => c.id));
   return candidates;
@@ -45,10 +49,11 @@ const reviewChoiceButtons = (candidates: ReturnType<Engine['mirrorCandidates']>)
   { text: '↩ 返回', data: 'rev:c:back' },
 ];
 
-function reviewNoticeStatusText(notice: ReviewNotice, engine: Engine, candidates = engine.mirrorCandidates()): string {
+function reviewNoticeStatusText(notice: ReviewNotice, engine: Engine, candidates = engine.mirrorCandidates(undefined, sourceOf(notice, engine))): string {
+  const name = nameOf(notice, engine);
   switch (notice.state) {
     case 'awaiting_link': {
-      let text = '🪞 是哪一則？點下方你手動搬到 X 的那則下游貼文。\n同時對應多則時，也可以「回覆這則通知」貼上多個鏡像代碼。系統不會反向同步這則 X 內容。\n';
+      let text = `🪞 是哪一則？點下方你手動搬到 ${name} 的那則貼文。\n同時對應多則時，也可以「回覆這則通知」貼上多個鏡像代碼。系統不會反向同步這則 ${name} 內容。\n`;
       for (const [index, candidate] of candidates.entries()) {
         const line = `\n• ${candidateLabel(candidate, 40)}\n   ${candidate.id}`;
         if (text.length + line.length > MAX_NOTICE_CHARS) return `${text}\n…還有 ${candidates.length - index} 則較不相似的沒列出`;
@@ -56,10 +61,10 @@ function reviewNoticeStatusText(notice: ReviewNotice, engine: Engine, candidates
       }
       return text;
     }
-    case 'approved': return '✅ 已批准：正在把這則 X 內容同步到其他平台，狀態請看 /status。';
+    case 'approved': return `✅ 已批准：正在把這則 ${name} 內容同步到其他平台，狀態請看 /status。`;
     case 'skipped': return ['x_post_deleted', 'x_post_edited'].includes(engine.store.getBatch(notice.batchId)?.reason ?? '')
-      ? '🗑 X 原文已經刪除，不用再決定了：不會同步這則內容。' : '🚫 已略過：不會同步這則 X 內容。';
-    case 'mirrored': return '🪞 已登記為手動鏡像：不會反向同步這則 X 內容。';
+      ? `🗑 ${name} 原文已經刪除，不用再決定了：不會同步這則內容。` : `🚫 已略過：不會同步這則 ${name} 內容。`;
+    case 'mirrored': return `🪞 已登記為手動鏡像：不會反向同步這則 ${name} 內容。`;
     default: return '';
   }
 }
@@ -95,8 +100,9 @@ function reminderText(reminder: Reminder, store: Store): string {
   return `${state}\n\n${label}`;
 }
 
-export const isOwnerPrivateMessage = (message: { chat: { id: string | number; type: string }; from?: { id: number } }, config: AppConfig): boolean =>
-  message.chat.type === 'private' && String(message.chat.id) === config.telegram.privateChatId && String(message.from?.id ?? '') === config.telegram.ownerId;
+export const isOwnerPrivateMessage = (message: { chat: { id: string | number; type: string }; from?: { id: number }; forward_origin?: unknown }, config: AppConfig): boolean =>
+  !message.forward_origin && message.chat.type === 'private' && String(message.chat.id) === config.telegram.privateChatId
+  && Boolean(message.from) && String(message.from?.id) === config.telegram.ownerId;
 
 const isPlainReply = (message: TelegramUpdateMessage, config: AppConfig): boolean =>
   Boolean(isOwnerPrivateMessage(message, config) && message.reply_to_message && !message.document && !message.text?.trim().startsWith('/'));
@@ -163,7 +169,7 @@ export async function handleCallback(query: TelegramCallbackQuery, context: Remi
         engine.action('skip', notice.batchId);
         store.setReviewNoticeState(notice.batchId, 'skipped');
         await telegram.answerCallbackQuery(query.id, '已略過，不會同步');
-      } else if (engine.mirrorCandidates().length) {
+      } else if (engine.mirrorCandidates(undefined, sourceOf(notice, engine)).length) {
         store.setReviewNoticeState(notice.batchId, 'awaiting_link');
         await telegram.answerCallbackQuery(query.id, '請點選是哪一則下游貼文');
       } else {
@@ -219,7 +225,7 @@ export async function handleReviewReply(message: TelegramUpdateMessage, context:
     return true;
   }
   store.setReviewNoticeState(notice.batchId, 'mirrored');
-  await telegram.sendPlain(`已登記為手動鏡像（${matched} 筆），將阻止反向同步這則 X 內容。`, 'private');
+  await telegram.sendPlain(`已登記為手動鏡像（${matched} 筆），將阻止反向同步這則 ${nameOf(notice, engine)} 內容。`, 'private');
   return true;
 }
 

@@ -126,9 +126,11 @@ test('housekeeping prunes old events and finished bookkeeping, and outbound matc
   try {
     store.db.prepare("INSERT INTO events(at,level,message) VALUES('2020-01-01T00:00:00.000Z','info','ancient')").run();
     for (let i = 0; i < 3; i++) store.event('info', `recent ${i}`);
+    const seen = (id: string, text: string) => store.outbound({ platform: 'bluesky', id, authorId: 'me', text, createdAt: new Date().toISOString(),
+      replyToId: null, relationKnown: true, visibility: 'public', attachments: [], metadataComplete: true });
     const done = store.enqueue('publish', 'x:1', 'telegram', '2026-01-01T00:00:00.000Z');
     store.updateJob(done, 'succeeded');
-    const open = store.enqueue('publish', 'x:2', 'telegram', '2026-01-01T00:00:00.000Z');
+    const open = store.enqueue('publish', 'x:2', 'bluesky', '2026-01-01T00:00:00.000Z');
     store.setSetting(`mention-plan:${done}`, []);
     store.setSetting(`mention-plan:${open}`, []);
     store.addBatch({ id: 'x:9', platform: 'x', rootId: '9', rootCreatedAt: '2026-01-01T00:00:00.000Z', cutoffAt: '2026-01-01T00:00:00.000Z', settleAt: '2026-01-01T00:00:00.000Z', state: 'ignored', reason: 'owner_override' });
@@ -139,11 +141,11 @@ test('housekeeping prunes old events and finished bookkeeping, and outbound matc
     assert.ok(!store.events().some(event => event.message === 'ancient'));
     assert.deepEqual(store.setting(`mention-plan:${open}`, 'gone'), [], 'an unfinished job keeps its pinned plan');
     store.beginStep(open, 'p', { text: 'copy text', sourcePostId: '2' }, '2026-01-01T00:00:00.000Z');
-    assert.equal(store.outbound('telegram', 'nope', 'copy text'), 'possible');
+    assert.equal(seen('nope', 'copy text'), 'possible');
     store.finishStep(open, 'p', { id: 'remote-7', uri: 'at://remote/7' });
-    assert.equal(store.outbound('telegram', 'remote-7', 'other'), 'known');
-    assert.equal(store.outbound('telegram', 'at://remote/7', 'other'), 'known');
-    assert.equal(store.outbound('telegram', 'remote-8', 'other'), undefined);
+    assert.equal(seen('remote-7', 'other'), 'known');
+    assert.equal(seen('at://remote/7', 'other'), 'known');
+    assert.equal(seen('remote-8', 'other'), undefined);
     const sent = store.enqueue('publish', 'x:5', 'telegram', '2026-01-01T00:00:00.000Z');
     store.beginStep(sent, 'p', { text: 'five', sourcePostId: '5' }, '2026-01-01T00:00:00.000Z');
     store.finishStep(sent, 'p', { id: '9', messageIds: [9], chatId: '1', sentAt: '2026-01-01T06:00:00.000Z' } as never);

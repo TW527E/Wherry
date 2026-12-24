@@ -43,23 +43,23 @@ test('every Telegram copy gets a 47-hour source check using its delivery time, w
       receipt(store, post.id, 'telegram', { sentAt: at(1) });
       store.markChecked(`x:${post.id}`, at(47.99));
     }
-    assert.equal(store.xPostsToRecheck(at(47.999)).length, 0, 'not yet 47 hours since delivery');
-    assert.equal(store.xPostsToRecheck(at(48), 1).length, 7, 'all seven bypass the one-post normal quota despite a recent check');
-    for (const post of store.xPostsToRecheck(at(48))) store.markChecked(post.key, at(48));
-    assert.equal(store.xPostsToRecheck(at(48)).length, 0, 'a check at hour 47 settles this deadline');
-    assert.equal(store.xPostsToRecheck(at(48.5)).length, 0, 'does not repeat the deadline check every scan');
+    assert.equal(store.postsToRecheck(at(47.999)).length, 0, 'not yet 47 hours since delivery');
+    assert.equal(store.postsToRecheck(at(48), 1).length, 7, 'all seven bypass the one-post normal quota despite a recent check');
+    for (const post of store.postsToRecheck(at(48))) store.markChecked(post.key, at(48));
+    assert.equal(store.postsToRecheck(at(48)).length, 0, 'a check at hour 47 settles this deadline');
+    assert.equal(store.postsToRecheck(at(48.5)).length, 0, 'does not repeat the deadline check every scan');
     // A later split part has its own deadline even though the original part was already checked.
     const job = store.jobsForAggregate('x:1')[0]!;
     store.beginStep(job.id, 'later-part', { sourcePostId: '1', text: 'later part' }, at(1));
     store.finishStep(job.id, 'later-part', { ...ref, sentAt: at(2) });
-    assert.deepEqual(store.xPostsToRecheck(at(49)).map(post => post.key), ['x:1']);
+    assert.deepEqual(store.postsToRecheck(at(49)).map(post => post.key), ['x:1']);
     store.retractStep(job.id, 'later-part');
-    assert.equal(store.xPostsToRecheck(at(49)).length, 0, 'already retracted parts have no deadline');
+    assert.equal(store.postsToRecheck(at(49)).length, 0, 'already retracted parts have no deadline');
     // Legacy receipts still work, using their durable step time.
     const legacy = store.jobsForAggregate('x:2')[0]!;
     store.finishStep(legacy.id, '2', ref);
     store.markChecked('x:2', at(46.99));
-    assert.deepEqual(store.xPostsToRecheck(at(47)).map(post => post.key), ['x:2']);
+    assert.deepEqual(store.postsToRecheck(at(47)).map(post => post.key), ['x:2']);
   } finally { store.close(); }
 });
 

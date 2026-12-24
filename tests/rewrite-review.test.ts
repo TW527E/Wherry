@@ -12,7 +12,7 @@ import { hash, saveUpload } from '../src/media.js';
 import { ArgonClient } from '../src/platforms/argon.js';
 import { SharkeyClient } from '../src/platforms/sharkey.js';
 import { readPageTweets } from '../src/platforms/x-page-data.js';
-import { XCollector } from '../src/platforms/x.js';
+import { XClient } from '../src/platforms/x.js';
 import { Store } from '../src/store.js';
 import { TelegramNotifications, handleCallback } from '../src/telegram-notifications.js';
 import type { Attachment, Collector, Destination, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, Transport, XPostState } from '../src/types.js';
@@ -162,7 +162,7 @@ test('a Telegram copy whose edit failed still gets its last check before the del
 test('posts X never answers for do not keep the others from being checked for deletion', async () => {
   const q = setup(), all = Array.from({ length: 6 }, (_, i) => post(i, `post ${i}`)), other = post(3100, 'other');
   await q.cycle(all, 15); await q.cycle(all, 890);
-  const due = q.store.xPostsToRecheck(at(1300)).map(p => p.post.id);
+  const due = q.store.postsToRecheck(at(1300)).map(p => p.post.id);
   for (const id of due) q.states.set(id, undefined);
   const sixth = all.find(p => !due.includes(p.id))!;
   q.states.set(sixth.id, { state: 'gone' });
@@ -227,7 +227,7 @@ test('uploading an image again repairs a file cut short by a crash', async () =>
 const page = (extra: object = {}) => ({ permalink: `/owner/status/${a.id}`, links: [a.url], time: a.createdAt, bodyHtml: 'text', articleText: 'text', truncated: false,
   pictures: [] as unknown[], linked: 0, hasVideoNode: false, protectedAccount: false, chromeText: '', pollDetected: false, ...extra });
 const shot = (name: string) => ({ url: `https://pbs.twimg.com/media/${name}.jpg`, alt: '', poster: false });
-const parse = async (reads: object[], collector = new XCollector(settings('telegram').x)) => {
+const parse = async (reads: object[], collector = new XClient(settings('telegram').x)) => {
   let turn = 0;
   const article = { evaluate: async () => reads[Math.min(turn++, reads.length - 1)], async scrollIntoViewIfNeeded() {}, page: () => ({ async waitForTimeout() {} }) };
   return (await collector['parseArticle'](article as never, { own: a.id, authorId: 'owner' } as never)).parsed;
@@ -242,7 +242,7 @@ test('photos come from the post they belong to, and all of them', async () => {
 
 test('short links are followed one at a time', async () => {
   let active = 0, peak = 0;
-  const collector = new XCollector(settings('telegram').x, { async request(url) {
+  const collector = new XClient(settings('telegram').x, { async request(url) {
     peak = Math.max(peak, ++active); await new Promise(resolve => setTimeout(resolve, 2)); active--;
     return { status: 302, headers: { location: `https://example.com/${url.at(-1)}` }, body: Buffer.alloc(0) };
   } });

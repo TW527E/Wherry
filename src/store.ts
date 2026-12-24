@@ -2,13 +2,20 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { cleanXLinks } from './text.js';
+import { migrate } from './migrations.js';
 import { normalizeMentionTarget, normalizeXHandle, type MentionTargets } from './mentions.js';
+import { normalizeText, similarity } from './text.js';
 import type { Batch, Classification, Destination, EventRecord, Job, JobState, Reminder, ReminderState, RemoteRef, ReviewNotice, ReviewNoticeState, SourcePlatform, SourcePost, StoredPost } from './types.js';
 
 type Row = Record<string, unknown>;
 const decode = <T>(value: unknown): T => JSON.parse(String(value)) as T;
 export const MIRROR_PENDING_MS = 72 * 3600_000;
+
+/** Message and 說說 ids are small numbers that would collide with each other, so as sources they carry where they belong. */
+export const telegramSource = (chatId: string | number, messageId: number): string => `${chatId}:${messageId}`;
+const telegramSourceId = (id: string): { chatId: string; messageId: number } => ({ chatId: id.slice(0, id.lastIndexOf(':')), messageId: Number(id.slice(id.lastIndexOf(':') + 1)) });
+export const argonSource = (id: number | string): string => `shuoshuo/${id}`;
+export const argonPostId = (source: string): string => source.replace(/^shuoshuo\//, '');
 
 /** Sort posts as written; X timestamps have 1s resolution, so ties break by original id. */
 export function inWrittenOrder(a: SourcePost, b: SourcePost): number {
@@ -16,30 +23,17 @@ export function inWrittenOrder(a: SourcePost, b: SourcePost): number {
   return a.createdAt.localeCompare(b.createdAt) || (a.platform === 'x' ? first.length - second.length : 0) || first.localeCompare(second);
 }
 
-const schema = `
-  PRAGMA journal_mode=WAL;
-  PRAGMA foreign_keys=ON;
-  PRAGMA busy_timeout=5000;
-  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS posts (key TEXT PRIMARY KEY, platform TEXT NOT NULL, external_id TEXT NOT NULL, payload TEXT NOT NULL, classification TEXT NOT NULL, reason TEXT NOT NULL, batch_id TEXT, first_seen_at TEXT NOT NULL, checked_at TEXT, UNIQUE(platform,external_id));
-  CREATE INDEX IF NOT EXISTS posts_batch ON posts(batch_id);
-  CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, platform TEXT NOT NULL, root_id TEXT NOT NULL, root_created_at TEXT NOT NULL, cutoff_at TEXT NOT NULL, settle_at TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS mirrors (id TEXT PRIMARY KEY, post_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, expires_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', matched_x_id TEXT);
-  CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, aggregate_id TEXT NOT NULL, destination TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due_at TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, UNIQUE(kind,aggregate_id,destination));
-  CREATE TABLE IF NOT EXISTS steps (job_id TEXT NOT NULL REFERENCES jobs(id), step_key TEXT NOT NULL, state TEXT NOT NULL, content TEXT NOT NULL, result TEXT, started_at TEXT NOT NULL, PRIMARY KEY(job_id,step_key));
-  CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL, entity_id TEXT);
-  CREATE TABLE IF NOT EXISTS manual_x_links (mirror_id TEXT NOT NULL REFERENCES mirrors(id), x_id TEXT NOT NULL, PRIMARY KEY(mirror_id,x_id));
-  CREATE TABLE IF NOT EXISTS reminders (message_id INTEGER NOT NULL, chat_id TEXT NOT NULL, aggregate_id TEXT NOT NULL, mirror_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'offered', x_url TEXT, at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, synced_revision INTEGER NOT NULL DEFAULT 0, edit_after TEXT, PRIMARY KEY(chat_id,message_id));
-  CREATE TABLE IF NOT EXISTS review_notices (batch_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'offered', synced_sig TEXT NOT NULL DEFAULT '', edit_after TEXT, at TEXT NOT NULL);
-`;
-
 export class Store {
   readonly db: DatabaseSync;
   constructor(private readonly path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
-    this.db.exec(schema);
-    if (path !== ':memory:') chmodSync(path, 0o600);
+    try {
+      this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+      migrate(this.db, path, () => this.acquireRuntimeLock());
+      if (path !== ':memory:') chmodSync(path, 0o600);
+      this.db.exec('PRAGMA journal_mode=WAL');
+    } catch (error) { this.db.close(); throw error; }
   }
 
   private get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -48,10 +42,11 @@ export class Store {
 
   /** Exclusive SQLite lock on a sidecar file: kernel-released on crash and shared across containers. */
   acquireRuntimeLock(): () => void {
-    const lock = new DatabaseSync(`${this.path}.lock`);
+    const lockPath = `${this.db.location() ?? this.path}.lock`;
+    const lock = new DatabaseSync(lockPath);
     try {
       lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;');
-      chmodSync(`${this.path}.lock`, 0o600);
+      chmodSync(lockPath, 0o600);
     } catch (error) {
       lock.close();
       if ((error as { errcode?: number }).errcode !== 5) throw error;
@@ -60,6 +55,7 @@ export class Store {
     return () => { if (lock.isOpen) lock.close(); };
   }
 
+  get isOpen(): boolean { return this.db.isOpen; }
   close(): void { this.db.close(); }
   transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -73,6 +69,10 @@ export class Store {
   }
   setSetting(key: string, value: unknown): void {
     this.run('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));
+  }
+
+  settingsLike(pattern: string): Array<[key: string, value: unknown]> {
+    return this.all('SELECT key,value FROM settings WHERE key GLOB ?', pattern).map(row => [String(row.key), decode<unknown>(row.value)]);
   }
 
   mentionMapping(handle: string): MentionTargets { return this.setting<MentionTargets>(`mention:x:${normalizeXHandle(handle)}`, {}); }
@@ -135,28 +135,28 @@ export class Store {
   refreshPost(key: string, post: SourcePost, reason: string): void {
     this.run('UPDATE posts SET payload=?,reason=? WHERE key=?', JSON.stringify(post), reason, key);
   }
-  telegramPostsToRecheck(now: string): StoredPost[] {
+  telegramPostsToRecheck(now: string, platform: Destination = 'x'): StoredPost[] {
     const t = Date.parse(now);
     // Final check from hour 47 before Telegram's 48-hour bot deletion window closes.
     return this.all(`SELECT p.* FROM steps s JOIN jobs j ON j.id=s.job_id
-      JOIN posts p ON p.platform='x' AND p.external_id=json_extract(s.content,'$.sourcePostId')
-      WHERE p.classification='ready' AND j.kind='publish' AND j.destination='telegram'
+      JOIN posts p ON p.platform=? AND p.external_id=json_extract(s.content,'$.sourcePostId')
+      WHERE p.classification='ready' AND j.kind='publish' AND j.destination='telegram' AND j.aggregate_id GLOB p.platform||':*'
       AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL
       AND json_array_length(json_extract(s.result,'$.messageIds'))>0
       AND COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)<=?
       AND COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)>?
       AND (p.checked_at IS NULL OR julianday(p.checked_at)<julianday(COALESCE(json_extract(s.result,'$.sentAt'),s.started_at))+47.0/24)
       GROUP BY p.key ORDER BY MIN(COALESCE(json_extract(s.result,'$.sentAt'),s.started_at))`,
-      new Date(t - 47 * 3600_000).toISOString(), new Date(t - 48 * 3600_000).toISOString()).map(r => this.postRow(r));
+      platform, new Date(t - 47 * 3600_000).toISOString(), new Date(t - 48 * 3600_000).toISOString()).map(r => this.postRow(r));
   }
-  /** `unanswered` holds when X last gave no answer for a post, so posts it never answers for cannot fill every scan. */
-  xPostsToRecheck(now: string, limit = 5, unanswered: ReadonlyMap<string, number> = new Map()): StoredPost[] {
+  /** `unanswered` holds when a platform last gave no answer for a post, so posts it never answers for cannot fill every scan. */
+  postsToRecheck(now: string, limit = 5, unanswered: ReadonlyMap<string, number> = new Map(), platform: Destination = 'x'): StoredPost[] {
     const t = Date.parse(now);
-    const urgent = this.telegramPostsToRecheck(now);
+    const urgent = this.telegramPostsToRecheck(now, platform);
     const urgentKeys = new Set(urgent.map(p => p.key));
-    const regular = this.all(`SELECT * FROM posts WHERE platform='x' AND first_seen_at>=? AND (classification='ready'
+    const regular = this.all(`SELECT * FROM posts WHERE platform=? AND batch_id IS NOT NULL AND first_seen_at>=? AND (classification='ready'
       OR (classification IN ('unsupported','mirror_review') AND batch_id IN (SELECT id FROM batches WHERE state='review')))
-      ORDER BY checked_at IS NOT NULL, checked_at`, new Date(t - 30 * 86400_000).toISOString())
+      ORDER BY checked_at IS NOT NULL, checked_at`, platform, new Date(t - 30 * 86400_000).toISOString())
       .map(r => ({ checked: r.checked_at ? Date.parse(String(r.checked_at)) : undefined, stored: this.postRow(r) }))
       .filter(({ checked, stored }) => !urgentKeys.has(stored.key)
         && (checked === undefined || t - checked >= Math.max(5 * 60_000, (t - Date.parse(stored.post.createdAt)) / 10)))
@@ -164,9 +164,9 @@ export class Store {
       .slice(0, limit).map(({ stored }) => stored);
     return [...urgent, ...regular];
   }
-  collectingXPosts(now: string): StoredPost[] {
-    return this.all("SELECT p.* FROM posts p JOIN batches b ON b.id=p.batch_id WHERE (b.state='open' OR (b.state='review' AND b.settle_at>=?)) AND p.platform='x' AND p.classification<>'deleted' ORDER BY b.state",
-      new Date(Date.parse(now) - 3600_000).toISOString()).map(r => this.postRow(r));
+  collectingPosts(now: string, platform: Destination = 'x'): StoredPost[] {
+    return this.all("SELECT p.* FROM posts p JOIN batches b ON b.id=p.batch_id WHERE (b.state='open' OR (b.state='review' AND b.settle_at>=?)) AND p.platform=? AND p.classification<>'deleted' ORDER BY b.state",
+      new Date(Date.parse(now) - 3600_000).toISOString(), platform).map(r => this.postRow(r));
   }
   markChecked(key: string, now: string): void { this.run('UPDATE posts SET checked_at=? WHERE key=?', now, key); }
   posts(limit = 100): StoredPost[] { return this.all('SELECT * FROM posts ORDER BY first_seen_at DESC, key DESC LIMIT ?', limit).map(r => this.postRow(r)); }
@@ -196,10 +196,10 @@ export class Store {
       GROUP BY b.id ORDER BY due_at LIMIT ?`, limit)
       .map(r => ({ ...this.batchRow(r), dueAt: String(r.due_at), destinations: decode<Destination[]>(r.destinations) }));
   }
-  deliveredXBatches(batchId?: string): Array<Batch & { destinations: Destination[] }> {
+  deliveredBatches(batchId?: string): Array<Batch & { destinations: Destination[] }> {
     return this.all(`SELECT b.*, json_group_array(j.destination) AS destinations FROM batches b
       JOIN jobs j ON j.aggregate_id=b.id AND j.kind='publish'
-      WHERE b.platform='x' AND b.state='sealed' AND (? IS NULL OR b.id=?)
+      WHERE b.platform<>'local' AND b.state='sealed' AND (? IS NULL OR b.id=?)
       AND EXISTS (SELECT 1 FROM posts p WHERE p.batch_id=b.id AND p.classification<>'deleted')
       GROUP BY b.id HAVING SUM(j.state='succeeded')>0 ORDER BY b.root_created_at DESC`, batchId ?? null, batchId ?? null)
       .map(r => ({ ...this.batchRow(r), destinations: decode<Destination[]>(r.destinations) }));
@@ -213,6 +213,8 @@ export class Store {
     this.run('UPDATE posts SET batch_id=? WHERE batch_id=?', next, id);
     this.run("UPDATE jobs SET aggregate_id=? WHERE aggregate_id=? AND kind<>'retract'", next, id);
     this.run('UPDATE review_notices SET batch_id=? WHERE batch_id=?', next, id);
+    this.run('UPDATE native_copies SET source_key=? WHERE source_key=?', next, id);
+    this.run("UPDATE OR IGNORE mirrors SET id='mirror:'||?,post_key=? WHERE post_key=? AND state='pending'", next, next, id);
     this.run('UPDATE settings SET key=? WHERE key=?', `review_choices:${next}`, `review_choices:${id}`);
   }
   newerVersion(postId: string): StoredPost | undefined {
@@ -226,15 +228,27 @@ export class Store {
     this.run('INSERT OR IGNORE INTO mirrors(id,post_key,payload,expires_at) VALUES(?,?,?,?)', id, key, JSON.stringify(post), new Date(Date.parse(now) + MIRROR_PENDING_MS).toISOString());
     return id;
   }
-  mirrors(now: string): Array<{ id: string; post: SourcePost; expired: boolean }> {
+  /** Rewrite a waiting mirror once its thread has grown. */
+  updateMirror(key: string, post: SourcePost): void { this.run("UPDATE mirrors SET payload=? WHERE post_key=? AND state='pending'", JSON.stringify(post), key); }
+  /** Posts the owner may have copied by hand to `platform`: everything written elsewhere that has no known copy there yet. */
+  mirrors(now: string, platform: SourcePlatform = 'x'): Array<{ id: string; post: SourcePost; expired: boolean }> {
     const threshold = new Date(Date.parse(now) - 7 * 86400_000).toISOString();
-    return this.all("SELECT * FROM mirrors WHERE state='pending' AND expires_at >= ?", threshold)
+    return this.all(`SELECT * FROM mirrors m WHERE (state='pending' OR (state='matched' AND ?<>'x')) AND expires_at >= ? AND post_key NOT GLOB ?
+      AND NOT EXISTS (SELECT 1 FROM native_copies c WHERE c.source_key=m.post_key AND c.platform=?)`, platform, threshold, `${platform}:*`, platform)
       .map(r => ({ id: String(r.id), post: decode<SourcePost>(r.payload), expired: String(r.expires_at) < now }));
   }
-  matchMirror(id: string, xId: string): void {
-    if (!this.get('SELECT 1 FROM mirrors WHERE id=?', id)) throw new Error('Mirror not found');
-    this.run('INSERT OR IGNORE INTO manual_x_links(mirror_id,x_id) VALUES(?,?)', id, xId);
-    this.run("UPDATE mirrors SET state='matched',matched_x_id=? WHERE id=?", xId, id);
+  matchMirror(id: string, copyId: string, platform: SourcePlatform = 'x'): void {
+    const mirror = this.get('SELECT post_key FROM mirrors WHERE id=?', id);
+    if (!mirror) throw new Error('Mirror not found');
+    this.run('INSERT OR IGNORE INTO native_copies(source_key,platform,copy_id) VALUES(?,?,?)', String(mirror.post_key), platform, copyId);
+    this.run("UPDATE jobs SET state='cancelled',error='manual_mirror_registered' WHERE kind='publish' AND aggregate_id=? AND destination=? AND state IN ('pending','failed','review')", String(mirror.post_key), platform);
+    if (platform !== 'x') return;
+    this.run('INSERT OR IGNORE INTO manual_x_links(mirror_id,x_id) VALUES(?,?)', id, copyId);
+    this.run("UPDATE mirrors SET state='matched',matched_x_id=? WHERE id=?", copyId, id);
+  }
+  /** Platforms the owner already posted this to by hand. */
+  nativeCopyPlatforms(sourceKey: string): Set<string> {
+    return new Set(this.all('SELECT DISTINCT platform FROM native_copies WHERE source_key=?', sourceKey).map(r => String(r.platform)));
   }
   dropPendingMirror(postKey: string): void { this.run("DELETE FROM mirrors WHERE post_key=? AND state='pending'", postKey); }
   mirrorMatchesXId(xId: string): boolean { return Boolean(this.get('SELECT 1 FROM manual_x_links WHERE x_id=? LIMIT 1', xId)); }
@@ -335,9 +349,9 @@ export class Store {
     const attention = this.all("SELECT * FROM jobs WHERE state IN ('failed','unknown','review') ORDER BY created_at DESC LIMIT 200").map(r => this.jobRow(r));
     return [...attention, ...this.jobs(limit)].filter(j => !seen.has(j.id) && Boolean(seen.add(j.id)));
   }
-  telegramDeleteBy(sourcePostId: string): string | undefined {
+  telegramDeleteBy(sourcePostId: string, platform = '*'): string | undefined {
     const r = this.get(`SELECT MIN(COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)) AS at FROM steps s JOIN jobs j ON j.id=s.job_id
-      WHERE j.kind='publish' AND j.destination='telegram' AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=?`, sourcePostId);
+      WHERE j.kind='publish' AND j.destination='telegram' AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND j.aggregate_id GLOB ?`, sourcePostId, `${platform}:*`);
     return r?.at ? new Date(Date.parse(String(r.at)) + 48 * 3600_000).toISOString() : undefined;
   }
   telegramDeletionFailures(): Job[] {
@@ -368,9 +382,9 @@ export class Store {
     const r = this.get("SELECT s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND j.aggregate_id=? AND j.destination=? AND s.step_key=? AND s.state IN ('succeeded','editing') AND s.result IS NOT NULL", aggregateId, destination, key);
     return r && decode<RemoteRef>(r.result);
   }
-  deliveredCopies(sourcePostId: string, destination?: Destination): Array<{ jobId: string; key: string; destination: Destination; ref: RemoteRef }> {
-    return this.all("SELECT s.job_id,s.step_key,j.destination,s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND s.state IN ('succeeded','stale','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND (? IS NULL OR j.destination=?)",
-      sourcePostId, destination ?? null, destination ?? null)
+  deliveredCopies(sourcePostId: string, destination?: Destination, platform = '*'): Array<{ jobId: string; key: string; destination: Destination; ref: RemoteRef }> {
+    return this.all("SELECT s.job_id,s.step_key,j.destination,s.result FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND s.state IN ('succeeded','stale','editing') AND s.result IS NOT NULL AND json_extract(s.content,'$.sourcePostId')=? AND (? IS NULL OR j.destination=?) AND j.aggregate_id GLOB ?",
+      sourcePostId, destination ?? null, destination ?? null, `${platform}:*`)
       .map(r => ({ jobId: String(r.job_id), key: String(r.step_key), destination: r.destination as Destination, ref: decode<RemoteRef>(r.result) }));
   }
   sentSteps(jobId: string): Array<{ rowid: number; state: string; sourcePostId: string; ref?: RemoteRef; outdated: boolean }> {
@@ -399,12 +413,39 @@ export class Store {
   finishStep(jobId: string, key: string, ref: RemoteRef): void { this.run("UPDATE steps SET state='succeeded',result=? WHERE job_id=? AND step_key=?", JSON.stringify(ref), jobId, key); }
   rejectStep(jobId: string, key: string): void { this.run("UPDATE steps SET state='rejected' WHERE job_id=? AND step_key=?", jobId, key); }
   discardStartedSteps(jobId: string): number { return Number(this.run("UPDATE steps SET state='rejected' WHERE job_id=? AND state='started'", jobId).changes); }
-  hasPreviewReceipt(jobId: string): boolean { return Boolean(this.get("SELECT 1 FROM steps WHERE job_id=? AND result LIKE '%preview:%' LIMIT 1", jobId)); }
+  hasPreviewReceipt(jobId: string): boolean { return Boolean(this.get("SELECT 1 FROM steps WHERE job_id=? AND json_extract(result,'$.id') LIKE 'preview:%' LIMIT 1", jobId)); }
+  /** Whether anything was ever really sent, so that this is not just a preview's record. */
+  hasRealReceipt(destination?: Destination): boolean {
+    return Boolean(this.get(`SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id
+      WHERE json_extract(s.result,'$.id') NOT LIKE 'preview:%' AND (? IS NULL OR j.destination=? AND j.kind='publish') LIMIT 1`, destination ?? null, destination ?? null));
+  }
 
-  outbound(platform: SourcePlatform, id: string, text: string): 'known' | 'possible' | undefined {
-    if (this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.result IS NOT NULL AND (json_extract(s.result,'$.id')=? OR json_extract(s.result,'$.uri')=?) LIMIT 1", platform, id, id)) return 'known';
-    const started = this.all("SELECT s.content FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.state='started'", platform);
-    return started.some(r => cleanXLinks(decode<{ text: string }>(r.content).text) === text) ? 'possible' : undefined;
+  /**
+   * Whether a post is a copy this program made. `pending` means a delivery to that platform is in flight right now, so the
+   * post may be that copy with its id not recorded yet; it must be looked at again later, never synced on a guess.
+   */
+  outbound(post: SourcePost): 'known' | 'pending' | 'possible' | undefined {
+    const { platform } = post;
+    if (platform === 'telegram') {
+      const { chatId, messageId } = telegramSourceId(post.id);
+      if (this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination='telegram' AND json_extract(s.result,'$.chatId')=? AND EXISTS (SELECT 1 FROM json_each(s.result,'$.messageIds') WHERE value=?) LIMIT 1", chatId, messageId)) return 'known';
+    }
+    const ids = [post.id, ...post.earlierVersions ?? []].map(id => platform === 'argon' ? argonPostId(id) : id);
+    if (platform !== 'telegram' && ids.some(id => this.get("SELECT 1 FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND s.result IS NOT NULL AND (json_extract(s.result,'$.id')=? OR json_extract(s.result,'$.uri')=?) LIMIT 1", platform, id, id))) return 'known';
+    const started = this.all("SELECT s.content,j.state FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.destination=? AND j.kind='publish' AND s.state='started'", platform);
+    if (started.some(r => r.state === 'running')) return 'pending';
+    const text = normalizeText(post.text);
+    if (started.some(r => {
+      const sent = normalizeText(decode<{ text: string }>(r.content).text);
+      return sent === text || (Boolean(sent && text) && (sent.includes(text) || text.includes(sent) || similarity(sent, text) >= 0.6));
+    })) return 'possible';
+    return undefined;
+  }
+  deliveriesSince(destination: Destination, since: string): number {
+    return Number(this.get("SELECT COUNT(*) AS n FROM steps s JOIN jobs j ON j.id=s.job_id WHERE j.kind='publish' AND j.destination=? AND COALESCE(json_extract(s.result,'$.sentAt'),s.started_at)>=? AND s.state<>'rejected'", destination, since)?.n);
+  }
+  syncedBatchesSince(since: string): number {
+    return Number(this.get("SELECT COUNT(DISTINCT aggregate_id) AS n FROM jobs WHERE kind='publish' AND created_at>=? AND aggregate_id NOT GLOB 'local:*'", since)?.n);
   }
 
   prune(now: string, eventDays = 30, keepEvents = 500): { events: number; settings: number } {
@@ -418,7 +459,8 @@ export class Store {
     });
   }
   mediaInUse(): Set<string> {
-    return new Set(this.all("SELECT payload FROM posts WHERE platform='local' AND batch_id IN (SELECT aggregate_id FROM jobs WHERE kind='publish' AND state NOT IN ('succeeded','cancelled'))")
+    return new Set(this.all(`SELECT payload FROM posts WHERE platform IN ('local','telegram') AND (batch_id IN (SELECT aggregate_id FROM jobs WHERE kind='publish' AND state NOT IN ('succeeded','cancelled'))
+      OR batch_id IN (SELECT id FROM batches WHERE state IN ('open','review')))`)
       .flatMap(r => decode<SourcePost>(r.payload).attachments.map(a => a.path).filter((p): p is string => Boolean(p))));
   }
 }

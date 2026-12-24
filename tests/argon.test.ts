@@ -8,7 +8,7 @@ import sharp from 'sharp';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { Engine } from '../src/engine.js';
-import { ArgonClient } from '../src/platforms/argon.js';
+import { ArgonClient, readShuoshuo } from '../src/platforms/argon.js';
 import type { HttpOptions, HttpResponse, PreparedImage, PublishPart, SourcePost, Transport } from '../src/types.js';
 
 const base = Date.parse('2026-09-19T00:00:00.000Z');
@@ -183,4 +183,30 @@ test('a quoted post goes into a closed drawer on Argon only, and never holds up 
   assert.deepEqual([drawer.summary, drawer.text, drawer.link], ['引用 owner 的推文', 'look', { label: '原說說', url: ref.url }]);
   store.updatePost('x:800', 'deleted', 'deleted_on_x');
   assert.equal((await partOf('805', { quoteUrl: own, quoted: { author: 'owner', text: 'look', attachments: [] } })).sections![0]!.quote, undefined, 'words deleted on X are not published again');
+});
+
+test('說說 written on the blog are read back as plain posts, and a trashed one counts as deleted', async () => {
+  const html = `<p>第一段 <strong>粗體</strong> <a href="https://example.com/x">連結</a> <img class="emoji" alt="😀" src="https://s.w.org/1.svg"></p>
+    <figure><img src="https://blog.example.com/a.jpg" alt="一隻貓"></figure><p>第二段<br>下一行 &amp; more</p><video src="https://blog.example.com/v.mp4"></video><script>bad()</script>`;
+  assert.deepEqual(readShuoshuo(html), {
+    text: '第一段 粗體 連結 https://example.com/x 😀\n\n第二段\n下一行 & more',
+    attachments: [{ kind: 'image', alt: '一隻貓', url: 'https://blog.example.com/a.jpg' }, { kind: 'video', alt: '', mimeType: 'video/mp4', url: 'https://blog.example.com/v.mp4' }],
+  });
+  const answers: Record<string, [number, unknown]> = {
+    'users/me': [200, { id: 3 }],
+    'shuoshuo?': [200, [{ id: 41, author: 3, date_gmt: '2026-12-01T08:00:00', link: 'https://blog.example.com/shuoshuo/41/', content: { rendered: '<p>早安</p>', protected: false } },
+      { id: 40, author: 3, date_gmt: '2026-12-01T07:00:00', link: 'https://blog.example.com/shuoshuo/40/', content: { rendered: '', protected: true } }]],
+    'shuoshuo/41': [200, { id: 41, status: 'publish' }], 'shuoshuo/40': [200, { id: 40, status: 'trash' }], 'shuoshuo/39': [404, { code: 'rest_post_invalid_id', message: 'Invalid post ID.' }], 'shuoshuo/38': [500, {}],
+  };
+  const client = new ArgonClient(loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), 'crosspost-')), DESTINATIONS: 'argon', ...argonEnv }).argon, { async request(url, options) {
+    assert.equal(options?.method ?? 'GET', 'GET', 'reading changes nothing');
+    const [status, value] = answers[Object.keys(answers).find(key => url.includes(`/${key}`))!]!;
+    return { status, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(value)) };
+  } });
+  const { posts, complete } = await client.collect();
+  assert.equal(complete, true);
+  assert.deepEqual(posts.map(p => [p.id, p.text, p.createdAt, p.visibility]), [
+    ['shuoshuo/41', '早安', '2026-12-01T08:00:00.000Z', 'public'], ['shuoshuo/40', '', '2026-12-01T07:00:00.000Z', 'restricted']]);
+  assert.deepEqual([await client.postState('shuoshuo/41'), await client.postState('shuoshuo/40'), await client.postState('shuoshuo/39'), await client.postState('shuoshuo/38')],
+    [{ state: 'live' }, { state: 'gone' }, { state: 'gone' }, undefined], 'a server error says nothing about the post');
 });

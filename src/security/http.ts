@@ -103,7 +103,10 @@ export class SafeHttp implements Transport {
         req.once('socket', s => s.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => { connected = true; }));
         const timer = setTimeout(() => { req.destroy(); fail('External request timed out'); }, timeoutMs);
         timer.unref();
-        req.on('close', () => clearTimeout(timer));
+        const stop = (): void => { req.destroy(); fail('External request stopped'); };
+        options.signal?.addEventListener('abort', stop, { once: true });
+        if (options.signal?.aborted) stop();
+        req.on('close', () => { clearTimeout(timer); options.signal?.removeEventListener('abort', stop); });
         req.on('error', () => fail('External request failed'));
         req.end(body);
       });

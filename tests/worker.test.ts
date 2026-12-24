@@ -205,7 +205,7 @@ test('a reminder delivery carries the interactive buttons and arms a reminder re
   const publisher: Publisher = {
     destination: 'telegram',
     async publish(part) {
-      if (part.key === 'notice') noticeButtons = part.buttons?.map(b => b.data);
+      if (part.key === 'notice') noticeButtons = part.buttons?.flatMap(b => b.data ?? []);
       return { id: `tg-${part.key}`, messageIds: [777], chatId: '999' };
     },
   };

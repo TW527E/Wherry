@@ -39,6 +39,16 @@ test('a single lane stays strictly serial', async () => {
   assert.deepEqual(order, [0, 1, 2], 'FIFO order holds even when earlier tasks are slower');
 });
 
+test('idle waits for work that is added while it waits', async () => {
+  const lane = new SerialWork(), order: string[] = [];
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  void lane.run(async () => { await pause(5); order.push('first'); });
+  const idle = lane.idle().then(() => order.push('idle'));
+  void lane.run(async () => { await pause(5); order.push('second'); });
+  await idle;
+  assert.deepEqual(order, ['first', 'second', 'idle']);
+});
+
 function telegramConfig() {
   return loadConfig({
     DATA_DIR: '/tmp', TELEGRAM_ENABLED: 'true', TELEGRAM_BOT_TOKEN: 'test-token',

@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { AppConfig } from '../config.js';
 import { contentWarning, isSensitiveContent } from '../content-warning.js';
 import { nativePollPayload } from '../poll.js';
-import type { Attachment, Collector, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, Transport } from '../types.js';
+import type { Attachment, Collector, PublishContext, PublishPart, Publisher, RemoteRef, SourcePost, SourceSnapshot, Transport, XPostState } from '../types.js';
 import { DESTINATION_MAX_MEDIA } from '../media.js';
 import {
   PlatformError, httpsBase, isoDate, jsonBody, multipart, nonempty, object, own, positiveInteger,
@@ -137,6 +137,12 @@ export class SharkeyClient implements Publisher, Collector {
     });
   }
 
+  /** Whose token this is, if it may tell: that takes read:account, which posting does not need. */
+  async tokenOwner(): Promise<string | undefined> {
+    try { const id = object(await this.api('i', {}))?.id; return noteId(id) ? id : undefined; }
+    catch (error) { if ((error as PlatformError).status === 403) return undefined; throw error; }
+  }
+
   private resolveFolder(): Promise<string | null> {
     if (this.folderId !== undefined) return Promise.resolve(this.folderId);
     const name = this.config.driveFolder;
@@ -268,6 +274,11 @@ export class SharkeyClient implements Publisher, Collector {
   async retract(ref: RemoteRef): Promise<void> {
     if (!noteId(ref.id)) throw new PlatformError('Not a Sharkey note reference', { code: 'InvalidReference' });
     await this.api('notes/delete', { noteId: ref.id }).catch(error => { if (object(error)?.code !== 'NO_SUCH_NOTE') throw error; });
+  }
+
+  async postState(id: string): Promise<XPostState | undefined> {
+    try { return object(await this.api('notes/show', { noteId: id }))?.id === id ? { state: 'live' } : undefined; }
+    catch (error) { return object(error)?.code === 'NO_SUCH_NOTE' ? { state: 'gone' } : undefined; }
   }
 
   async collect(since?: string): Promise<SourceSnapshot> {

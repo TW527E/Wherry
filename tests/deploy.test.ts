@@ -49,7 +49,22 @@ test('deployment dry-run copies prebuilt output only with no-build and excludes 
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.includes('--exclude=dist'), build === 1);
     assert.ok(result.stdout.includes('--exclude=.env.*'));
+    assert.ok(result.stdout.includes('--exclude=wherry.toml*'));
     assert.ok(result.stdout.includes('--exclude=*.session.json'));
     assert.ok(result.stdout.includes('install -m 0644'));
   }
+});
+
+test('the Docker build context excludes settings, backups and runtime state but includes the template', () => {
+  const ignored = readFileSync(new URL('../.dockerignore', import.meta.url), 'utf8').split(/\r?\n/);
+  for (const pattern of ['.env', '.env.*', 'wherry.toml*', 'data', 'x-session.json', '*.session.json']) assert.ok(ignored.includes(pattern), pattern);
+  assert.ok(!ignored.includes('wherry.example.toml'));
+  assert.match(readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8'), /^COPY package.json wherry\.example\.toml /m);
+});
+
+test('the pairing instructions stop a competing poller first and use the actual service paths', () => {
+  const result = invoke('SERVICE_NAME=personal; SERVICE_GROUP=bridge; NODE_BIN=/usr/bin/node; PREFIX=/opt/bridge; print_next_steps');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /stop personal\.service[\s\S]*--working-directory=\/opt\/bridge \/usr\/bin\/node dist\/cli\.js setup --telegram[\s\S]*restart personal\.service/);
+  assert.doesNotMatch(result.stdout, /X_HANDLE=</);
 });

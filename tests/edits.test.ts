@@ -147,12 +147,12 @@ function live(destinations: Destination[] = ['bluesky'], env: Record<string, str
   const config = loadConfig({ DATA_DIR: join(tmpdir(), 'wherry-edits-unused'), DESTINATIONS: destinations.join(','), BLUESKY_ENABLED: 'true', X_ENABLED: 'true', X_HANDLE: 'owner', ...env });
   const store = new Store(':memory:');
   const states = new Map<string, XPostState>();
-  const engine = new Engine(store, config, offline, async key => states.get(key) ?? { state: 'live' });
+  const engine = new Engine(store, config, offline, async key => hooks.silent ? undefined : states.get(key) ?? { state: 'live' });
   engine.ingest(snapshot([], -1000), at(-1000));
   for (const platform of ['bluesky', 'sharkey'] as const) engine.ingest({ ...snapshot([], -900), platform, accountId: `did:${platform}` }, at(-900));
   const standing = new Map<string, { text: string; parent?: string; destination: Destination }>();
   const keys: string[] = [];
-  const hooks: { beforePublish?: (part: PublishPart) => Promise<void> | void; afterPublish?: (part: PublishPart) => Promise<void> | void; onRetract?: (ref: RemoteRef) => void; onEdit?: (ref: RemoteRef, part: PublishPart) => Promise<void> | void } = {};
+  const hooks: { silent?: boolean; beforePublish?: (part: PublishPart) => Promise<void> | void; afterPublish?: (part: PublishPart) => Promise<void> | void; onRetract?: (ref: RemoteRef) => void; onEdit?: (ref: RemoteRef, part: PublishPart) => Promise<void> | void } = {};
   let count = 0;
   const publishers = new Map(destinations.map(destination => [destination, { destination,
     async publish(part: PublishPart, context: PublishContext): Promise<RemoteRef> {
@@ -408,11 +408,11 @@ test('an edit only the old post\'s own page reveals is treated like any other', 
 });
 
 test('a link between versions that arrives a scan late still leaves one of them', async () => {
-  const { cycle, wall, store, engine } = live();
+  const { cycle, wall, store, hooks } = live();
   const a = post(0, '一'), b = reply(10, '二', a);
   await cycle([a, b], 20);
   const plain = post(30, '一改');
-  (engine as unknown as { xPostState: () => Promise<undefined> }).xPostState = async () => undefined;
+  hooks.silent = true;
   await cycle([plain, b], 60);
   assert.equal(store.batches(9).length, 2, 'nothing says they are one post yet');
   await cycle([{ ...plain, earlierVersions: [a.id] }, b], 120);

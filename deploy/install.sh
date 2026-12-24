@@ -244,7 +244,7 @@ sync_source() {
     return 0
   fi
   log "同步程式碼：$SOURCE_DIR → $PREFIX"
-  local -a excluded=(.git data node_modules .env '.env.*' x-session.json '*.session.json')
+  local -a excluded=(.git data node_modules .env '.env.*' 'wherry.toml*' x-session.json '*.session.json')
   (( DO_BUILD )) && excluded+=(dist)
   local name rsync_excludes=() tar_excludes=()
   for name in "${excluded[@]}"; do
@@ -348,8 +348,7 @@ ensure_env_file() {
     [[ "$written" == "${DATA_DIR%/}" || "${written%/}" == "${DATA_DIR%/}" ]] \
       || die "環境檔的 DATA_DIR 沒有正確寫入（目前：${written:-空}）；請手動設定成 $DATA_DIR。"
   fi
-  warn "環境檔目前是範本內容：請編輯 $ENV_FILE，填好 token／chat id 後再 restart。"
-  warn "預設 APP_MODE=preview，不會對外發布；確認抓取正常後再改成 live。"
+  ok "目前是預覽模式，不會對外發布；還沒啟用任何平台，接下來的設定步驟會印在最後。"
 }
 
 # ── unit 檔 ──────────────────────────────────────────────────────────────────
@@ -488,7 +487,7 @@ cmd_status() {
   printf '\n\033[1m近期日誌\033[0m\n'
   journalctl -u "$SERVICE_NAME.service" -n 40 --no-pager 2>&1 | sed 's/^/  /' || true
   printf '\n\033[1m提示\033[0m\n'
-  echo "  · 服務執行中時不要跑同一份 DATA_DIR 的 CLI（doctor／once／import-session 都要它的鎖）。"
+  echo "  · once、import-session 等命令要獨占資料目錄。資料庫版本相符時可以直接用 doctor、status。"
   echo "    需要時先 systemctl stop $SERVICE_NAME，或改用 Telegram 指令（/status、/session）。"
   echo "  · 環境檔：$ENV_FILE（這個腳本不會顯示它的內容）"
   echo "  · 追蹤日誌：journalctl -u $SERVICE_NAME -f"
@@ -560,18 +559,24 @@ print_next_steps() {
   cat <<EOF
 
 接下來（由你手動完成，腳本不會代做）
-  1. 檢查設定：sudoedit $ENV_FILE
-     先維持 APP_MODE=preview 確認抓取正常，再改成 live。
-  2. 匯入 X 登入（服務執行中會鎖住資料目錄，先停再匯入）：
+  1. 已設定的機器人不必重配。首次配對或更換擁有者時，最後問要不要啟動時選 n，因為服務由 systemd 管理。
+     如果同一個機器人已經在輪詢，先執行 sudo systemctl stop $SERVICE_NAME.service
+     sudo systemd-run --pty --wait --collect --uid=$SERVICE_USER --gid=$SERVICE_GROUP \\
+       --property=EnvironmentFile=$ENV_FILE \\
+       --working-directory=$PREFIX $NODE_BIN dist/cli.js setup --telegram
+     sudo systemctl restart $SERVICE_NAME.service
+     啟動後可用 /settings 開啟設定選單，平台、密碼、預覽或正式發布都在那裡按。
+     寫在 $ENV_FILE 裡的設定會固定住，機器人改不了；要改用機器人設定就刪掉那幾行。
+     不用機器人就把 --telegram 拿掉，第一題選 n 逐題回答，或自己編輯環境檔。
+  2. 要用 X：在機器人裡打開 X，照指示把 x-session.json 傳給它，不必停機。
+     不想讓登入檔經過 Telegram 的話，自己匯入（服務執行中會鎖住資料目錄，先停再匯入）：
      sudo systemctl stop $SERVICE_NAME.service
-     sudo -u $SERVICE_USER -- env DATA_DIR=$DATA_DIR X_ENABLED=true X_HANDLE=<你的帳號> \\
+     sudo -u $SERVICE_USER -- env DATA_DIR=$DATA_DIR X_HANDLE=你的帳號 \\
        X_SESSION_FILE=$DATA_DIR/x-session.json $NODE_BIN $PREFIX/dist/cli.js import-session
-     （或在本機 login 後用 Telegram /session 上傳，不必停機）
      sudo systemctl start $SERVICE_NAME.service
   3. 看狀態：$PROG status      追日誌：journalctl -u $SERVICE_NAME -f
-  4. 互動提醒與指令輪詢需要 TELEGRAM_POLL_COMMANDS=true 且 live 模式。
 
-提醒：X 發文永遠是手動的；這個服務只讀 X，不會也不能代你發文。
+提醒：自動發文到 X 預設關閉。X 禁止這種自動操作，帳號可能被停用，打開前請先讀 README。
 EOF
 }
 

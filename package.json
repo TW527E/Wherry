@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "X-first personal cross-posting with manual X publishing and Telegram assistance",
+  "description": "Keeps one person's posts in sync across X, Bluesky, Sharkey, Telegram and WordPress",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -22,6 +22,7 @@
     "ipaddr.js": "^2.3.0",
     "playwright-core": "^1.56.1",
     "sharp": "^0.35.4",
+    "smol-toml": "^1.9.1",
     "twitter-text": "^3.1.0",
     "zod": "^4.1.12"
   },

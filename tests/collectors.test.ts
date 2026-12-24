@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
 import { BlueskyClient } from '../src/platforms/bluesky.js';
 import { SharkeyClient } from '../src/platforms/sharkey.js';
-import { XCollector } from '../src/platforms/x.js';
+import { XClient } from '../src/platforms/x.js';
 import type { Page } from 'playwright-core';
 import type { HttpResponse, Transport } from '../src/types.js';
 
@@ -23,7 +23,7 @@ test('X reloads only the exact Posts timeline, never a thread or Replies page', 
       async reload() { calls.push(`reload ${current}`); },
       async title() { throw stop; },
     } as unknown as Page;
-    const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E' }).x);
+    const collector = new XClient(loadConfig({ X_HANDLE: 'TW527E' }).x);
     collector['page'] = page;
     await assert.rejects(() => collector.collect(), error => error === stop);
     assert.deepEqual(calls, [current === profile ? `reload ${profile}` : `goto ${profile}`], current);
@@ -46,7 +46,7 @@ test('an X scan that scrolls past the checkpoint is complete even though every s
     locator, waitForTimeout: async () => undefined,
     mouse: { async wheel() { rendered = Math.min(rendered + 4, dates.length); } },
   } as unknown as Page;
-  const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E', X_MAX_PAGES: '4' }).x);
+  const collector = new XClient(loadConfig({ X_HANDLE: 'TW527E', X_MAX_PAGES: '4' }).x);
   collector['page'] = page;
   collector['hasReplyConnectorBelow'] = async () => false;
   collector['parseArticle'] = async (_article: unknown, ctx: { own: string; authorId: string }) => ({
@@ -83,7 +83,7 @@ function browserCollector(status: (id: string) => unknown, media?: { video: bool
   } };
   let main: Listener | undefined;
   const page = { isClosed: () => false, context: () => context, on(_event: string, value: Listener) { main = value; } } as unknown as Page;
-  const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E' }).x, undefined, media);
+  const collector = new XClient(loadConfig({ X_HANDLE: 'TW527E' }).x, undefined, media);
   collector['page'] = page;
   collector['watch'](page);
   return { collector, opened, closed: () => closed, timeline: (payload: unknown, url?: string) => respond(main, payload, url) };
@@ -314,7 +314,7 @@ test('an X long post reads its full text once from its own status page, and fail
   const focal = { filter: () => focal, first: () => focal, async waitFor() {}, evaluate: async () => ({ html, truncated: cut-- > 0 }) };
   const tab = { async route() {}, async goto(url: string) { visits.push(url); }, async waitForTimeout() {}, locator: () => focal, async close() { closed++; } };
   const article = { page: () => ({ context: () => ({ newPage: async () => tab }) }) };
-  const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E' }).x);
+  const collector = new XClient(loadConfig({ X_HANDLE: 'TW527E' }).x);
   const read = async (id: string): Promise<string> => (await collector['fullText'](article as never, id)).html;
   assert.equal(await read('42'), '<span>full long text</span>');
   assert.equal(await read('42'), '<span>full long text</span>');
@@ -343,7 +343,7 @@ function timelineCollector(posts: Array<{ createdAt: string; repost?: boolean }>
     isClosed: () => false, url: () => 'https://x.com/TW527E', async reload() {}, async title() { return 'X'; }, locator, waitForTimeout: async () => undefined,
     mouse: { async wheel() { rendered = Math.min(rendered + 4, posts.length); if (++scrolls === options.stopAt) options.signal!.abort(); } },
   } as unknown as Page;
-  const collector = new XCollector(loadConfig({ X_HANDLE: 'TW527E', X_MAX_PAGES: options.pages ?? '2' }).x);
+  const collector = new XClient(loadConfig({ X_HANDLE: 'TW527E', X_MAX_PAGES: options.pages ?? '2' }).x);
   collector['page'] = page;
   collector['hasReplyConnectorBelow'] = async () => false;
   collector['parseArticle'] = async (_article: unknown, ctx: { own: string; authorId: string }) => ({ articleText: '',

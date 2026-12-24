@@ -272,7 +272,7 @@ test('identical questions do not auto-match different polls, and uncertain nativ
   const { engine, store, jobs } = engineFixture(t, [source], ['sharkey']);
   const item = (await engine.parts(jobs[0]!, at(650)))[0]!;
   store.beginStep(jobs[0]!.id, item.key, { text: item.text }, at(700));
-  assert.equal(store.outbound('sharkey', 'unconfirmed', cleanXLinks(item.text)), 'possible');
+  assert.equal(store.outbound({ ...native, id: 'unconfirmed', text: cleanXLinks(item.text) }), 'possible');
   store.finishStep(jobs[0]!.id, item.key, { id: 'native' });
   engine.ingest({ platform: 'sharkey', accountId: 'owner', posts: [{ ...native, text: item.text }], fetchedAt: at(710), complete: true, warnings: [] }, at(710));
   assert.equal(store.getPost('sharkey', 'native')!.reason, 'outbound_known');

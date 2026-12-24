@@ -20,7 +20,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json ./
+COPY package.json wherry.example.toml ./
 RUN mkdir -p /app/data && chown -R bridge:bridge /app
 USER bridge
 EXPOSE 3000

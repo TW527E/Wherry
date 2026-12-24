@@ -745,7 +745,8 @@ test('quoting your own synced post quotes its downstream copy; anything else lin
     if (destination === 'sharkey') assert.ok(other.text.startsWith(`other\n\n[引用 someone 的推文](${url})`));
     else {
       assert.equal(other.text, 'other\n\n引用 someone 的推文', 'words to tap instead of a bare address');
-      assert.deepEqual(other.links, [{ start: 7, end: 21, url }], destination);
+      assert.deepEqual(other.links, [{ start: 7, end: 21, url: destination === 'telegram' ? 'https://i.fixupx.com/someone/status/1' : url }], 'Telegram alone gets the article link');
+      assert.equal(other.sourceUrl, 'https://fixupx.com/owner/status/901', 'the post itself is no article');
     }
   }
 });
@@ -761,7 +762,7 @@ test('the quote line is never cut in two and always fits, however long the post 
       const parts = (await engine.parts(store.getJob(store.enqueue('publish', `x:${id}`, destination, at(0)))!)).filter(part => !part.isFooter);
       const linked = parts.filter(part => part.links);
       assert.equal(linked.length, 1, `${destination} ${length}`);
-      assert.deepEqual(linked[0]!.links!.map(link => [linked[0]!.text.slice(link.start, link.end), link.url]), [['引用 someone 的推文', url]]);
+      assert.deepEqual(linked[0]!.links!.map(link => [linked[0]!.text.slice(link.start, link.end), link.url]), [['引用 someone 的推文', destination === 'telegram' ? url.replace('fixupx', 'i.fixupx') : url]]);
       if (destination === 'bluesky') continue;
       const { TelegramClient } = await import('../src/platforms/telegram.js');
       const client = new TelegramClient({ ...engine.config.telegram, token: 'offline', publicChatId: '-1001' }, { async request(_url, options) {

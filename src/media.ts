@@ -6,7 +6,7 @@ import { HttpError } from './security/http.js';
 import type { Attachment, Destination, PreparedImage, Transport } from './types.js';
 
 export const X_MAX_MEDIA = 20;
-export const DESTINATION_MAX_MEDIA: Record<Destination, number> = { argon: X_MAX_MEDIA, sharkey: 16, telegram: 10, bluesky: 10 };
+export const DESTINATION_MAX_MEDIA: Record<Destination, number> = { argon: X_MAX_MEDIA, sharkey: 16, telegram: 10, bluesky: 10, x: 4 };
 
 interface MediaConfig { dataDir: string; maxDownloadBytes: number; maxImageBytes: number }
 export class UnsupportedMediaError extends Error {

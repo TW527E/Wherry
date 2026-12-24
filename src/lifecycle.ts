@@ -6,4 +6,6 @@ export class SerialWork {
     return next;
   }
   async drain(): Promise<void> { await this.tail; }
+  /** Resolves once nothing runs and nothing waits, including what was added meanwhile. */
+  async idle(): Promise<void> { for (let seen: unknown; seen !== this.tail;) { seen = this.tail; await seen; } }
 }

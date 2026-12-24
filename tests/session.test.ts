@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
 import { loadConfig } from '../src/config.js';
-import { installSession } from '../src/platforms/x.js';
+import { installSession, loginInteractive } from '../src/platforms/x.js';
 import { buildSessionFile, parseSessionFile, filterXState, MAX_SESSION_BYTES, type StorageState } from '../src/platforms/session.js';
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
@@ -79,4 +80,15 @@ test('the shared session installer rejects disabled X or a different handle befo
   const file = buildSessionFile(stateWith([{ name: 'auth_token', domain: '.x.com' }]), 'other');
   await assert.rejects(installSession(loadConfig({}).x, file), /X_ENABLED is false/);
   await assert.rejects(installSession(loadConfig({ X_ENABLED: 'true', X_HANDLE: 'owner' }).x, file), /different configured X handle/);
+});
+
+test('interactive login requires a readable matching account', async t => {
+  const config = loadConfig({ X_BROWSER: 'path', CHROMIUM_PATH: process.execPath, X_HANDLE: 'me', X_PROFILE_DIR: 'unused' });
+  let text = '';
+  const page = { goto: async () => {}, locator: () => ({ waitFor: async () => {}, evaluate: async () => text ? [text.slice(1)] : [] }) };
+  t.mock.method(chromium, 'launchPersistentContext', async () => ({ pages: () => [page], close: async () => {} }));
+  for (text of ['', '@other', '@me']) {
+    const status = await loginInteractive(config.x, { waitForEnter: async () => {} });
+    assert.equal(status.authenticated, text === '@me');
+  }
 });
