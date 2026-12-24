@@ -2,6 +2,9 @@
 
 # Wherry
 
+> [!IMPORTANT]
+> **這主要是我自己用的個人項目。** 想拿程式碼去用，我沒意見。
+
 個人跨平台同步工具：在 X、Bluesky、dvd.chat（Sharkey）、Telegram 頻道或 WordPress Argon 主題的說說發一則，其他平台就各出現一份。每個平台各有兩個開關：📥 接收（把那裡的新貼文同步出去）和 📤 發送（把其他平台的新貼文發過去），在 Telegram 機器人裡按一下就能切換。**自動發到 X 預設關閉**。
 
 - 設定與維運：[`docs/configuration.md`](docs/configuration.md)
