@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# crosspost-bridge systemd system service 部署腳本
+# Wherry 的 systemd system service 部署腳本
 #
 # 只在 Linux + systemd 上執行，且需要 root 權限。它不會公開任何東西，也不會把秘密
 # 印到畫面上：環境檔只會被寫入／檢查，內容不會被讀出來顯示。
@@ -21,13 +21,13 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 
 # ── 預設值（可用選項覆寫）────────────────────────────────────────────────────
 SOURCE_DIR="$REPO_ROOT"
-PREFIX="/opt/Twitter-Sharkey-Bluesky"
-DATA_DIR="/var/lib/crosspost-bridge"
-ENV_FILE="/etc/crosspost-bridge/crosspost-bridge.env"
-SERVICE_NAME="crosspost-bridge"
-SERVICE_USER="crosspost"
+PREFIX="/opt/Wherry"
+DATA_DIR="/var/lib/wherry"
+ENV_FILE="/etc/wherry/wherry.env"
+SERVICE_NAME="wherry"
+SERVICE_USER="wherry"
 SERVICE_GROUP=""
-BACKUP_DIR="/var/backups/crosspost-bridge"
+BACKUP_DIR="/var/backups/wherry"
 BUILD_USER=""
 NODE_BIN=""
 UNIT_TEMPLATE=""
@@ -39,7 +39,20 @@ PRUNE_DEV=0
 PURGE_CONFIG=0
 PURGE_DATA=0
 GROUP_GIVEN=0
+GIVEN=" "       # 命令列指定了哪些名稱與路徑
 COMMAND=""
+UNIT_DIR="/etc/systemd/system"
+
+# 這個專案改名成 Wherry 以前的預設值。update 遇到還在用它們的安裝，會換成上面的新名稱。
+NEW_PREFIX="$PREFIX" NEW_DATA_DIR="$DATA_DIR" NEW_ENV_FILE="$ENV_FILE" NEW_SERVICE_NAME="$SERVICE_NAME" NEW_USER="$SERVICE_USER"
+OLD_PREFIX="/opt/Twitter-Sharkey-Bluesky"
+OLD_DATA_DIR="/var/lib/crosspost-bridge"
+OLD_ENV_FILE="/etc/crosspost-bridge/crosspost-bridge.env"
+OLD_SERVICE_NAME="crosspost-bridge"
+OLD_USER="crosspost"
+OLD_BACKUP_DIR="/var/backups/crosspost-bridge"
+RENAME=0        # 裝在這台上的是不是舊名稱
+UNIT_CWD=""     # 已安裝的服務在哪個目錄執行
 
 # ── 輸出工具 ─────────────────────────────────────────────────────────────────
 log()  { printf '\033[1;34m▸\033[0m %s\n' "$*"; }
@@ -49,13 +62,25 @@ die()  { printf '\033[1;31m✘\033[0m %s\n' "$*" >&2; exit 1; }
 
 on_error() {
   local code=$?
-  printf '\033[1;31m✘\033[0m 第 %s 行執行失敗（結束碼 %s）；系統可能停在中途狀態，請看上面的訊息再重跑。\n' \
-    "${BASH_LINENO[0]:-?}" "$code" >&2
+  local state="；系統可能停在中途狀態，請看上面的訊息再重跑"
+  (( ! ${#UNDO[@]} )) || state=""
+  printf '\033[1;31m✘\033[0m 第 %s 行執行失敗（結束碼 %s）%s。\n' "${BASH_LINENO[0]:-?}" "$code" "$state" >&2
 }
 trap on_error ERR
 
 TMP_FILES=()
-cleanup() { local f; for f in ${TMP_FILES[@]+"${TMP_FILES[@]}"}; do rm -f -- "$f"; done; }
+UNDO=()         # 換名稱到一半失敗時，倒著執行就能回到原樣
+cleanup() {
+  local i f
+  trap - ERR; trap '' INT TERM HUP
+  set +e
+  if (( ${#UNDO[@]} )); then
+    warn "沒有完成，正在換回原本的名稱和服務……"
+    for (( i = ${#UNDO[@]} - 1; i >= 0; i-- )); do eval "${UNDO[i]}" || warn "這一步沒有成功，請手動處理：${UNDO[i]}"; done
+    warn "已經換回原樣。解決上面的問題後，再跑一次 update。"
+  fi
+  for f in ${TMP_FILES[@]+"${TMP_FILES[@]}"}; do rm -f -- "$f"; done
+}
 trap cleanup EXIT
 
 quote_cmd() { local out="" a; for a in "$@"; do out+="$(printf '%q ' "$a")"; done; printf '%s' "${out% }"; }
@@ -67,6 +92,10 @@ run() {
   printf '  \033[2m$ %s\033[0m\n' "$(quote_cmd "$@")"
   "$@"
 }
+
+undo()  { (( DRY_RUN )) || UNDO+=("$(quote_cmd "$@")"); }
+move()  { run mv -T -- "$1" "$2"; undo mv -T -- "$2" "$1"; }
+given() { [[ "$GIVEN" == *" $1 "* ]]; }
 
 need_root() {
   (( DRY_RUN )) && return 0
@@ -83,7 +112,7 @@ need_linux() {
 
 usage() {
   cat <<EOF
-$PROG — crosspost-bridge 的 systemd system service 部署腳本
+$PROG — Wherry 的 systemd system service 部署腳本
 
 用法：
   sudo $PROG [命令] [選項]
@@ -91,10 +120,11 @@ $PROG — crosspost-bridge 的 systemd system service 部署腳本
 命令：
   install      首次安裝（預設）：建立帳號與目錄、安裝程式、產生 unit、啟用並啟動
   update       更新：停止服務、備份資料目錄、同步程式碼、重新建置、重啟
+               （還在用舊名稱 crosspost-bridge 的安裝會一併換成 Wherry 的名稱）
   status       顯示服務狀態、unit 內容與近期日誌
   uninstall    停止並移除 unit（預設保留環境檔與資料目錄）
 
-選項：
+選項（已經裝過的話，沒指定的路徑與帳號沿用安裝時的）：
   --source DIR        程式碼來源目錄（預設：$REPO_ROOT）
   --prefix DIR        程式安裝位置（預設：$PREFIX）
   --data-dir DIR      SQLite／媒體／X profile 的位置（預設：$DATA_DIR）
@@ -126,6 +156,27 @@ $PROG — crosspost-bridge 的 systemd system service 部署腳本
 EOF
 }
 
+# ── 已經安裝的服務 ───────────────────────────────────────────────────────────
+unit_value() { sed -n "s/^$2=//p" "$1" | tail -n 1; }
+
+# 服務實際用的路徑與帳號以它的 unit 為準，命令列指定的優先；更新時就不必重打安裝時的選項。
+adopt_installed() {
+  local unit pair value
+  if ! given SERVICE_NAME && [[ -f "$UNIT_DIR/$OLD_SERVICE_NAME.service" ]]; then
+    SERVICE_NAME="$OLD_SERVICE_NAME"; RENAME=1
+  fi
+  unit="$UNIT_DIR/$SERVICE_NAME.service"
+  [[ -f "$unit" ]] || return 0
+  UNIT_CWD="$(unit_value "$unit" WorkingDirectory)"
+  value="$(unit_value "$unit" ExecStart)"; value="${value#* }"
+  if ! given PREFIX && [[ "$value" == /*/dist/cli.js\ serve ]]; then PREFIX="${value%/dist/cli.js serve}"; fi
+  if ! given SERVICE_USER && (( ! GROUP_GIVEN )); then SERVICE_GROUP="$(unit_value "$unit" Group)"; fi
+  for pair in DATA_DIR=ReadWritePaths ENV_FILE=EnvironmentFile SERVICE_USER=User; do
+    value="$(unit_value "$unit" "${pair#*=}")"
+    if ! given "${pair%%=*}" && [[ -n "$value" ]]; then printf -v "${pair%%=*}" '%s' "$value"; fi
+  done
+}
+
 # ── 參數解析 ─────────────────────────────────────────────────────────────────
 parse_args() {
   while (($#)); do
@@ -134,13 +185,13 @@ parse_args() {
         [[ -z "$COMMAND" ]] || die "只能指定一個命令（已有 $COMMAND）"
         COMMAND="$1"; shift ;;
       --source)     SOURCE_DIR="${2:?--source 需要一個路徑}"; shift 2 ;;
-      --prefix)     PREFIX="${2:?--prefix 需要一個路徑}"; shift 2 ;;
-      --data-dir)   DATA_DIR="${2:?--data-dir 需要一個路徑}"; shift 2 ;;
-      --env-file)   ENV_FILE="${2:?--env-file 需要一個路徑}"; shift 2 ;;
-      --service)    SERVICE_NAME="${2:?--service 需要一個名稱}"; shift 2 ;;
-      --user)       SERVICE_USER="${2:?--user 需要一個名稱}"; shift 2 ;;
+      --prefix)     GIVEN+="PREFIX "; PREFIX="${2:?--prefix 需要一個路徑}"; shift 2 ;;
+      --data-dir)   GIVEN+="DATA_DIR "; DATA_DIR="${2:?--data-dir 需要一個路徑}"; shift 2 ;;
+      --env-file)   GIVEN+="ENV_FILE "; ENV_FILE="${2:?--env-file 需要一個路徑}"; shift 2 ;;
+      --service)    GIVEN+="SERVICE_NAME "; SERVICE_NAME="${2:?--service 需要一個名稱}"; shift 2 ;;
+      --user)       GIVEN+="SERVICE_USER "; SERVICE_USER="${2:?--user 需要一個名稱}"; shift 2 ;;
       --group)      SERVICE_GROUP="${2:?--group 需要一個名稱}"; GROUP_GIVEN=1; shift 2 ;;
-      --backup-dir) BACKUP_DIR="${2:?--backup-dir 需要一個路徑}"; shift 2 ;;
+      --backup-dir) GIVEN+="BACKUP_DIR "; BACKUP_DIR="${2:?--backup-dir 需要一個路徑}"; shift 2 ;;
       --build-user) BUILD_USER="${2:?--build-user 需要一個名稱}"; shift 2 ;;
       --prune-dev)  PRUNE_DEV=1; shift ;;
       --no-start)   DO_START=0; shift ;;
@@ -154,7 +205,8 @@ parse_args() {
     esac
   done
   COMMAND="${COMMAND:-install}"
-  (( GROUP_GIVEN )) || SERVICE_GROUP="$SERVICE_USER"
+  adopt_installed
+  [[ -n "$SERVICE_GROUP" ]] || SERVICE_GROUP="$SERVICE_USER"
 
   # 路徑必須是絕對路徑，且不能含有會破壞 unit 樣板的換行或分隔字元。
   local name value
@@ -186,7 +238,7 @@ require_node() {
 
 check_source() {
   [[ -f "$SOURCE_DIR/package.json" ]] || die "在 $SOURCE_DIR 找不到 package.json；用 --source 指定程式碼目錄。"
-  UNIT_TEMPLATE="$SOURCE_DIR/deploy/crosspost-bridge.service"
+  UNIT_TEMPLATE="$SOURCE_DIR/deploy/wherry.service"
   [[ -f "$UNIT_TEMPLATE" ]] || die "找不到 unit 樣板 $UNIT_TEMPLATE"
   [[ -f "$SOURCE_DIR/.env.example" ]] || die "找不到 $SOURCE_DIR/.env.example，無法產生環境檔範本。"
   if (( ! DO_BUILD )) && [[ ! -f "$SOURCE_DIR/dist/cli.js" ]]; then
@@ -319,16 +371,16 @@ set_env_value() {
 }
 
 ensure_env_file() {
-  if [[ -e "$ENV_FILE" ]]; then
-    ok "環境檔已存在，保持不動：$ENV_FILE"
+  if [[ -e "$ENV_FILE" ]] || (( RENAME && DRY_RUN )); then
+    ok "沿用原本的環境檔：$ENV_FILE"
     run chmod 0640 "$ENV_FILE"
     run chown root:"$SERVICE_GROUP" "$ENV_FILE"
 
     local configured
     configured="$(env_file_value "$ENV_FILE" DATA_DIR || true)"
     if [[ -n "$configured" && "$configured" != /* ]]; then
-      warn "環境檔的 DATA_DIR=$configured 是相對路徑。服務的工作目錄是唯讀的 $PREFIX，"
-      warn "相對路徑會讓它寫不進 SQLite。請改成絕對路徑（例如 DATA_DIR=$DATA_DIR）。"
+      warn "環境檔的 DATA_DIR=$configured 是相對路徑，服務會去錯的地方找資料。"
+      warn "請改成絕對路徑（例如 DATA_DIR=$DATA_DIR）。"
     elif [[ -n "$configured" && "${configured%/}" != "${DATA_DIR%/}" ]]; then
       warn "環境檔裡的 DATA_DIR=$configured 與 --data-dir $DATA_DIR 不一致。"
       warn "unit 的 ReadWritePaths 用的是 $DATA_DIR；請改環境檔，或用 --data-dir $configured 重跑。"
@@ -338,8 +390,7 @@ ensure_env_file() {
 
   log "從範本建立環境檔：$ENV_FILE"
   run install -o root -g "$SERVICE_GROUP" -m 0640 "$SOURCE_DIR/.env.example" "$ENV_FILE"
-  # 服務的 cwd 是安裝目錄（ProtectSystem=strict 下唯讀），範本裡的 DATA_DIR=./data
-  # 這種相對路徑會讓服務寫不進資料庫，所以新檔一律改寫成絕對路徑。
+  # 範本裡的 DATA_DIR=./data 是相對路徑，新檔一律改寫成絕對路徑。
   # X_PROFILE_DIR／X_SESSION_FILE 留空即可，它們會跟著 DATA_DIR 解析成絕對路徑。
   set_env_value "$ENV_FILE" DATA_DIR "$DATA_DIR"
   if (( ! DRY_RUN )); then
@@ -359,12 +410,9 @@ render_unit() {
   p="$(sed_escape "$PREFIX")"; d="$(sed_escape "$DATA_DIR")"; e="$(sed_escape "$ENV_FILE")"
   u="$(sed_escape "$SERVICE_USER")"; g="$(sed_escape "$SERVICE_GROUP")"; n="$(sed_escape "$NODE_BIN")"
   # ExecStart 的執行檔必須是字面絕對路徑：systemd 不會展開程式位置上的變數。
-  sed -e "s|/opt/Twitter-Sharkey-Bluesky|$p|g" \
-      -e "s|/var/lib/crosspost-bridge|$d|g" \
-      -e "s|/etc/crosspost-bridge/crosspost-bridge.env|$e|g" \
-      -e "s|^User=.*|User=$u|" \
+  sed -e "s|^User=.*|User=$u|" \
       -e "s|^Group=.*|Group=$g|" \
-      -e "s|^WorkingDirectory=.*|WorkingDirectory=$p|" \
+      -e "s|^WorkingDirectory=.*|WorkingDirectory=$d|" \
       -e "s|^ExecStart=.*|ExecStart=$n $p/dist/cli.js serve|" \
       -e "s|^EnvironmentFile=.*|EnvironmentFile=$e|" \
       -e "s|^ReadWritePaths=.*|ReadWritePaths=$d|" \
@@ -376,14 +424,14 @@ install_unit() {
   tmp="$(mktemp)"; TMP_FILES+=("$tmp")
   render_unit "$tmp"
   if (( DRY_RUN )); then
-    dry_note "寫入 /etc/systemd/system/$SERVICE_NAME.service（由 $UNIT_TEMPLATE 產生）："
+    dry_note "寫入 $UNIT_DIR/$SERVICE_NAME.service（由 $UNIT_TEMPLATE 產生）："
     sed 's/^/      /' "$tmp"
     return 0
   fi
-  run install -o root -g root -m 0644 "$tmp" "/etc/systemd/system/$SERVICE_NAME.service"
+  run install -o root -g root -m 0644 "$tmp" "$UNIT_DIR/$SERVICE_NAME.service"
   if command -v systemd-analyze >/dev/null 2>&1; then
     local output status
-    output="$(systemd-analyze verify "/etc/systemd/system/$SERVICE_NAME.service" 2>&1)" && status=0 || status=$?
+    output="$(systemd-analyze verify "$UNIT_DIR/$SERVICE_NAME.service" 2>&1)" && status=0 || status=$?
     [[ -n "$output" ]] && printf '%s\n' "$output" | sed 's/^/    /'
     if (( status == 0 )); then ok "unit 語法檢查通過。"
     else warn "systemd-analyze 對 unit 提出警告（常見於舊版 systemd 不認得某些沙盒選項）；請看上面的訊息。"; fi
@@ -420,6 +468,10 @@ start_service() {
 
 # ── 命令實作 ─────────────────────────────────────────────────────────────────
 cmd_install() {
+  if [[ ! -f "$UNIT_DIR/$SERVICE_NAME.service" && -e "$PREFIX/.git" && "${SOURCE_DIR%/}" != "${PREFIX%/}" ]]; then
+    die "$PREFIX 是另一份 git checkout，安裝會蓋掉它。請到那裡執行 deploy/install.sh，或用 --prefix 指定別的位置。"
+  fi
+
   log "步驟 1/7：建立帳號與目錄"
   ensure_account
   ensure_dirs
@@ -448,37 +500,210 @@ cmd_install() {
 
 cmd_update() {
   log "更新 $SERVICE_NAME"
-  local backup="$BACKUP_DIR/${SERVICE_NAME}-$(date +%Y%m%d%H%M%S).tar.gz"
+  if (( RENAME )); then plan_rename; fi
   if systemctl is-active --quiet "$SERVICE_NAME.service" 2>/dev/null; then
     log "停止服務（避免與共用資料目錄的 CLI 衝突）"
+    if (( RENAME )); then undo systemctl start "$SERVICE_NAME.service"; fi
     run systemctl stop "$SERVICE_NAME.service"
   fi
-  if [[ -d "$DATA_DIR" ]]; then
-    log "備份資料目錄 → $backup"
-    run install -d -o root -g root -m 0700 "$BACKUP_DIR"
-    if (( DRY_RUN )); then
-      dry_note "tar -C $(dirname -- "$DATA_DIR") --xattrs --acls -czf $backup $(basename -- "$DATA_DIR")"
-    else
-      # 不能用 run()：命令列輸出會混進 tar 的 stdout。
-      tar -C "$(dirname -- "$DATA_DIR")" --xattrs --acls -czf "$backup" "$(basename -- "$DATA_DIR")"
-      ok "備份完成：$backup（含 SQLite 的 -wal／-shm）"
-    fi
-  else
-    warn "找不到資料目錄 $DATA_DIR，跳過備份。"
+  backup_data
+  if (( RENAME )); then
+    [[ -e "$TO_PREFIX" ]] || undo rm -rf -- "$TO_PREFIX"
+    PREFIX="$TO_PREFIX"
   fi
   sync_source
   build_app
+  if (( RENAME )); then apply_rename; fi
+  carry_settings
   ensure_env_file
+  if (( RENAME )); then
+    undo systemctl daemon-reload
+    undo rm -f -- "$UNIT_DIR/$SERVICE_NAME.service"
+  fi
   install_unit
+  if (( RENAME )); then retire_old_unit; fi
   daemon_reload
+  UNDO=()   # 到這裡都換好了；之後只剩啟動
   local rc=0
   start_service || rc=1
+  if (( RENAME )); then
+    if (( rc == 0 )); then drop_old_prefix; fi
+    print_names
+  fi
   print_next_steps
   return "$rc"
 }
 
+backup_data() {
+  local backup="$BACKUP_DIR/${SERVICE_NAME}-$(date +%Y%m%d%H%M%S).tar.gz"
+  if [[ ! -d "$DATA_DIR" ]]; then warn "找不到資料目錄 $DATA_DIR，跳過備份。"; return 0; fi
+  log "備份資料目錄 → $backup"
+  run install -d -o root -g root -m 0700 "$BACKUP_DIR"
+  if (( DRY_RUN )); then
+    dry_note "tar -C $(dirname -- "$DATA_DIR") --xattrs --acls -czf $backup $(basename -- "$DATA_DIR")"
+  else
+    # 不能用 run()：命令列輸出會混進 tar 的 stdout。
+    tar -C "$(dirname -- "$DATA_DIR")" --xattrs --acls -czf "$backup" "$(basename -- "$DATA_DIR")"
+    ok "備份完成：$backup（含 SQLite 的 -wal／-shm）"
+  fi
+}
+
+# ── 換成 Wherry 的名稱 ───────────────────────────────────────────────────────
+# 先決定每一項要不要換：自訂過的保持原樣，換不了的沿用舊名稱並說明原因，不讓更新卡住。
+# 上次換到一半就斷電的話，已經搬過去的直接接著用。
+plan_rename() {
+  TO_PREFIX="$PREFIX" TO_DATA_DIR="$DATA_DIR" TO_ENV_FILE="$ENV_FILE" TO_USER="$SERVICE_USER"
+  # 程式會在新位置重新建置，不用搬。如果就是從舊目錄執行的，那是使用者自己的 checkout，不動它。
+  if ! given PREFIX && [[ "$PREFIX" == "$OLD_PREFIX" && "${SOURCE_DIR%/}" != "$OLD_PREFIX" ]]; then
+    if [[ "${SOURCE_DIR%/}" == "$NEW_PREFIX" || -z "$(ls -A -- "$NEW_PREFIX" 2>/dev/null)" ]]; then TO_PREFIX="$NEW_PREFIX"
+    else warn "$NEW_PREFIX 已經有別的東西，程式留在 $PREFIX。"; fi
+  fi
+  if ! given SERVICE_USER && [[ "$SERVICE_USER" == "$OLD_USER" ]]; then
+    if ! id -u "$OLD_USER" >/dev/null 2>&1 && id -u "$NEW_USER" >/dev/null 2>&1; then
+      SERVICE_USER="$NEW_USER" TO_USER="$NEW_USER"
+      if ! getent group "$SERVICE_GROUP" >/dev/null; then SERVICE_GROUP="$NEW_USER"; fi
+    elif getent passwd "$NEW_USER" >/dev/null || getent group "$NEW_USER" >/dev/null; then
+      warn "已經有別的 $NEW_USER 帳號或群組，服務帳號維持 $OLD_USER。"
+    elif grep -lsx "User=$OLD_USER" "$UNIT_DIR"/*.service | grep -qvxF "$UNIT_DIR/$OLD_SERVICE_NAME.service"; then
+      warn "還有別的服務使用 $OLD_USER 帳號，所以不改名。"
+    else TO_USER="$NEW_USER"; fi
+  fi
+  if ! given DATA_DIR && [[ "$DATA_DIR" == "$OLD_DATA_DIR" ]] && movable "$DATA_DIR" "$NEW_DATA_DIR"; then
+    TO_DATA_DIR="$NEW_DATA_DIR"
+    [[ -e "$DATA_DIR" ]] || DATA_DIR="$NEW_DATA_DIR"
+  fi
+  if ! given ENV_FILE && [[ "$ENV_FILE" == "$OLD_ENV_FILE" ]] && movable "${OLD_ENV_FILE%/*}" "${NEW_ENV_FILE%/*}"; then TO_ENV_FILE="$NEW_ENV_FILE"; fi
+  if ! given BACKUP_DIR && [[ -e "$OLD_BACKUP_DIR" ]] && movable "$OLD_BACKUP_DIR" "$BACKUP_DIR"; then move "$OLD_BACKUP_DIR" "$BACKUP_DIR"; fi
+}
+
+movable() {
+  if [[ -e "$1" && -e "$2" ]]; then warn "$2 已經存在，$1 留在原位。"; return 1; fi
+  if mountpoint -q -- "$1" 2>/dev/null; then warn "$1 是掛載點，留在原位。"; return 1; fi
+}
+
+apply_rename() {
+  log "換成 Wherry 的名稱"
+  # systemd 給服務的 HOME 來自帳號資料，所以帳號要跟資料目錄一起換。UID 不變，檔案的擁有者不用改。
+  local -a change=() back=()
+  if [[ "$TO_DATA_DIR" != "$DATA_DIR" && "$(getent passwd "$SERVICE_USER" | cut -d: -f6)" == "$DATA_DIR" ]]; then
+    change+=(-d "$TO_DATA_DIR"); back+=(-d "$DATA_DIR")
+  fi
+  if [[ "$TO_USER" != "$SERVICE_USER" ]]; then change+=(-l "$TO_USER"); back+=(-l "$SERVICE_USER"); fi
+  if (( ${#change[@]} )); then
+    if run usermod "${change[@]}" "$SERVICE_USER"; then
+      undo usermod "${back[@]}" "$TO_USER"
+      if [[ "$TO_USER" != "$SERVICE_USER" && "$SERVICE_GROUP" == "$SERVICE_USER" ]] && run groupmod -n "$TO_USER" "$SERVICE_GROUP"; then
+        undo groupmod -n "$SERVICE_GROUP" "$TO_USER"
+        SERVICE_GROUP="$TO_USER"
+      fi
+      SERVICE_USER="$TO_USER"
+    else
+      warn "帳號 $SERVICE_USER 改不了，帳號和資料目錄都維持原樣。"
+      TO_DATA_DIR="$DATA_DIR"
+    fi
+  fi
+  if [[ "$TO_DATA_DIR" != "$DATA_DIR" ]]; then
+    move "$DATA_DIR" "$TO_DATA_DIR"
+    DATA_DIR="$TO_DATA_DIR"
+  fi
+  if [[ "$TO_ENV_FILE" != "$ENV_FILE" ]]; then
+    [[ ! -e "${ENV_FILE%/*}" ]] || move "${ENV_FILE%/*}" "${TO_ENV_FILE%/*}"
+    if (( DRY_RUN )) || [[ -e "${TO_ENV_FILE%/*}/${ENV_FILE##*/}" ]]; then move "${TO_ENV_FILE%/*}/${ENV_FILE##*/}" "$TO_ENV_FILE"; fi
+    ENV_FILE="$TO_ENV_FILE"
+  fi
+  SERVICE_NAME="$NEW_SERVICE_NAME"
+}
+
+# 服務以前在程式目錄裡執行，那裡的 .env 和 wherry.toml 也算設定；現在改在資料目錄執行，所以帶過去。
+carry_settings() {
+  local name
+  if [[ -n "$UNIT_CWD" && "$UNIT_CWD" != "$DATA_DIR" ]]; then
+    for name in .env wherry.toml; do
+      [[ -f "$UNIT_CWD/$name" ]] || continue
+      if ! runuser -u "$SERVICE_USER" -- test -r "$UNIT_CWD/$name" 2>/dev/null; then
+        warn "服務讀不到 $UNIT_CWD/$name，所以不帶過去。"; continue
+      fi
+      [[ ! -e "$DATA_DIR/$name" ]] || move "$DATA_DIR/$name" "$DATA_DIR/$name.unused"
+      if (( RENAME )); then undo rm -f -- "$DATA_DIR/$name"; fi
+      run install -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0600 "$UNIT_CWD/$name" "$DATA_DIR/$name"
+    done
+  fi
+  if (( RENAME )); then repoint "$ENV_FILE" "$DATA_DIR/wherry.toml" "$DATA_DIR/.env"; fi
+}
+
+# 檔案裡寫死的舊位置跟著換成新的。
+repoint() {
+  local file; local -a changes=() as=()
+  if [[ "$DATA_DIR" == "$NEW_DATA_DIR" ]]; then changes+=(-e "s#$OLD_DATA_DIR([^[:alnum:]_.-]|\$)#$NEW_DATA_DIR\\1#g"); fi
+  if [[ "$ENV_FILE" == "$NEW_ENV_FILE" ]]; then changes+=(-e "s#$OLD_ENV_FILE#$NEW_ENV_FILE#g" -e "s#${OLD_ENV_FILE%/*}/#${NEW_ENV_FILE%/*}/#g"); fi
+  (( ${#changes[@]} )) || return 0
+  if (( DRY_RUN )); then dry_note "把設定裡寫死的舊位置換成新的：$*"; return 0; fi
+  for file in "$@"; do
+    TMP_FILES+=("$file.before-rename")
+    [[ -f "$file" ]] && grep -qE "$OLD_DATA_DIR|${OLD_ENV_FILE%/*}" "$file" || continue
+    # 服務自己的目錄用服務的身分改，root 才不會被那裡的連結帶去改別的檔案。
+    if [[ "$file" == "$DATA_DIR"/* ]]; then as=(runuser -u "$SERVICE_USER" --); else as=(env); fi
+    "${as[@]}" cp -p -- "$file" "$file.before-rename"
+    undo mv -fT -- "$file.before-rename" "$file"
+    printf '  \033[2m$ 換掉裡面寫死的舊位置：%s\033[0m\n' "$file"
+    "${as[@]}" sed -i -E "${changes[@]}" "$file"
+  done
+}
+
+# 停用舊 unit；使用者自己加的 drop-in 跟著換名。
+retire_old_unit() {
+  local old="$UNIT_DIR/$OLD_SERVICE_NAME.service" new="$UNIT_DIR/$SERVICE_NAME.service"
+  if [[ -d "$old.d" && ! -e "$new.d" ]]; then
+    move "$old.d" "$new.d"
+    repoint "$new.d"/*.conf
+  fi
+  if systemctl is-enabled --quiet "$OLD_SERVICE_NAME.service" 2>/dev/null; then
+    undo systemctl enable "$OLD_SERVICE_NAME.service"
+    run systemctl disable "$OLD_SERVICE_NAME.service"
+  fi
+  move "$old" "$old.before-rename"
+  TMP_FILES+=("$old.before-rename")
+}
+
+# 舊的程式目錄只是一份複製品，換好就刪掉；裡面若有不屬於程式的東西，就整個留著。
+drop_old_prefix() {
+  [[ "$PREFIX" != "$OLD_PREFIX" && "${SOURCE_DIR%/}" != "$OLD_PREFIX" && -d "$OLD_PREFIX" ]] || return 0
+  local path name extra=""
+  while IFS= read -r -d '' path; do
+    name="${path##*/}"
+    case "$name" in
+      node_modules|dist|.env.example) continue ;;
+      .git|data|.env*|wherry.toml*|x-session.json|*.session.json) ;;
+      *) [[ ! -e "$PREFIX/$name" ]] || continue ;;
+    esac
+    cmp -s -- "$path" "$DATA_DIR/$name" || extra+=" $name"
+  done < <(find "$OLD_PREFIX" -mindepth 1 -maxdepth 1 -print0)
+  if [[ -z "$extra" ]] && grep -qsF "$OLD_PREFIX" "$ENV_FILE" "$DATA_DIR/wherry.toml" "$DATA_DIR/.env" "$UNIT_DIR/$SERVICE_NAME.service.d"/*.conf; then
+    extra=" （設定裡還有項目指向這裡）"
+  fi
+  if [[ -n "$extra" ]]; then
+    warn "服務不再使用 $OLD_PREFIX，但裡面有不是程式的東西，所以沒有刪除：$extra"
+    return 0
+  fi
+  run rm -rf -- "$OLD_PREFIX"
+}
+
+print_names() {
+  cat <<EOF
+
+名稱已經換成 Wherry，以後用這些：
+  服務    $SERVICE_NAME
+  帳號    $SERVICE_USER
+  程式    $PREFIX
+  資料    $DATA_DIR
+  環境檔  $ENV_FILE
+  備份    $BACKUP_DIR
+自己寫的排程、備份或監控若用到舊名稱（$OLD_SERVICE_NAME），記得一起改。
+EOF
+}
+
 cmd_status() {
-  local unit="/etc/systemd/system/$SERVICE_NAME.service"
+  local unit="$UNIT_DIR/$SERVICE_NAME.service"
   printf '\n\033[1m%s.service\033[0m\n' "$SERVICE_NAME"
   if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE_NAME.service" >/dev/null 2>&1; then
     systemctl --no-pager --full status "$SERVICE_NAME.service" 2>&1 | sed 's/^/  /' || true
@@ -529,12 +754,12 @@ cmd_uninstall() {
   fi
 
   if systemctl is-enabled --quiet "$SERVICE_NAME.service" 2>/dev/null \
-     || [[ -f "/etc/systemd/system/$SERVICE_NAME.service" ]]; then
+     || [[ -f "$UNIT_DIR/$SERVICE_NAME.service" ]]; then
     run systemctl disable --now "$SERVICE_NAME.service" || true
   else
     warn "找不到已安裝的 $SERVICE_NAME.service，仍會清理殘留檔案。"
   fi
-  run rm -f "/etc/systemd/system/$SERVICE_NAME.service"
+  run rm -f "$UNIT_DIR/$SERVICE_NAME.service"
   daemon_reload
 
   if (( PURGE_CONFIG )); then
@@ -563,7 +788,7 @@ print_next_steps() {
      如果同一個機器人已經在輪詢，先執行 sudo systemctl stop $SERVICE_NAME.service
      sudo systemd-run --pty --wait --collect --uid=$SERVICE_USER --gid=$SERVICE_GROUP \\
        --property=EnvironmentFile=$ENV_FILE \\
-       --working-directory=$PREFIX $NODE_BIN dist/cli.js setup --telegram
+       --working-directory=$DATA_DIR $NODE_BIN $PREFIX/dist/cli.js setup --telegram
      sudo systemctl restart $SERVICE_NAME.service
      啟動後可用 /settings 開啟設定選單，平台、密碼、預覽或正式發布都在那裡按。
      寫在 $ENV_FILE 裡的設定會固定住，機器人改不了；要改用機器人設定就刪掉那幾行。
@@ -584,9 +809,9 @@ EOF
 main() {
   parse_args "$@"
   if (( DRY_RUN )); then
-    printf '\n\033[1mcrosspost-bridge 部署：%s\033[0m（dry-run：不會改動系統）\n\n' "$COMMAND"
+    printf '\n\033[1mWherry 部署：%s\033[0m（dry-run：不會改動系統）\n\n' "$COMMAND"
   else
-    printf '\n\033[1mcrosspost-bridge 部署：%s\033[0m\n\n' "$COMMAND"
+    printf '\n\033[1mWherry 部署：%s\033[0m\n\n' "$COMMAND"
   fi
 
   # status 是唯讀的，不需要 root。
@@ -595,6 +820,11 @@ main() {
   need_linux
   need_root
   if [[ "$COMMAND" == "uninstall" ]]; then cmd_uninstall; return 0; fi
+
+  if (( RENAME )) && [[ "$COMMAND" == "install" ]]; then
+    log "這台已經裝過了（$SERVICE_NAME），改成更新。"
+    COMMAND="update"
+  fi
 
   require_node
   check_source

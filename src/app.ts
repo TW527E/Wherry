@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type { AppConfig } from './config.js';
 import { Engine, Worker, collectCycle } from './engine.js';
 import { safeError } from './errors.js';
@@ -63,6 +64,7 @@ export function createRuntime(config: AppConfig, panel?: SettingsPanel) {
   let releaseLock: () => void;
   try { releaseLock = store.acquireRuntimeLock(); } catch (error) { store.close(); throw error; }
   store.recoverInterrupted();
+  store.followUploads(join(config.dataDir, 'media', 'uploads'));
   engine.startSources();
 
   // Two serial lanes keep quick owner commands responsive behind long collect/publish cycles; SQLite guards cross-lane safety.

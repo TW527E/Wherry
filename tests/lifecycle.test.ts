@@ -6,6 +6,7 @@ import https from 'node:https';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { loadConfig } from '../src/config.js';
 import { Engine, Worker, collectCycle } from '../src/engine.js';
@@ -235,7 +236,7 @@ test('only one process holds the runtime lock, and status and doctor work withou
     const store = new Store(path), other = new Store(path);
     const release = store.acquireRuntimeLock();
     assert.throws(() => other.acquireRuntimeLock(), /already in use/);
-    const run = (command: string) => execFileSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', command], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory, DATABASE_PATH: path, X_ENABLED: 'false', VIDEO_ENABLED: 'true', FFMPEG_PATH: '/missing/ffmpeg' } });
+    const run = (command: string) => execFileSync(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../src/cli.ts', import.meta.url)), command], { cwd: directory, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory, DATABASE_PATH: path, X_ENABLED: 'false', VIDEO_ENABLED: 'true', FFMPEG_PATH: '/missing/ffmpeg' } });
     assert.match(run('status'), /mode=preview/);
     const doctor = JSON.parse(run('doctor'));
     assert.match(doctor.video.ffmpeg, /problem/);

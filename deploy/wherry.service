@@ -1,5 +1,5 @@
 [Unit]
-Description=Crosspost Bridge scheduler and worker
+Description=Wherry scheduler and worker
 Documentation=https://github.com/TW527E/Wherry
 Wants=network-online.target
 After=network-online.target
@@ -8,14 +8,14 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=crosspost
-Group=crosspost
-WorkingDirectory=/opt/Twitter-Sharkey-Bluesky
-EnvironmentFile=/etc/crosspost-bridge/crosspost-bridge.env
+User=wherry
+Group=wherry
+WorkingDirectory=/var/lib/wherry
+EnvironmentFile=/etc/wherry/wherry.env
 # The executable must be a literal absolute path: systemd performs no variable expansion on
 # the program token of ExecStart. deploy/install.sh rewrites this line with the node binary
 # it detected (and rewrites it again on every `update`).
-ExecStart=/usr/bin/node /opt/Twitter-Sharkey-Bluesky/dist/cli.js serve
+ExecStart=/usr/bin/node /opt/Wherry/dist/cli.js serve
 Restart=on-failure
 RestartSec=10s
 TimeoutStartSec=120s
@@ -34,7 +34,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/crosspost-bridge
+ReadWritePaths=/var/lib/wherry
 
 [Install]
 WantedBy=multi-user.target

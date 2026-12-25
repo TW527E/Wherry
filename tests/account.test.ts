@@ -17,10 +17,10 @@ function server(t: TestContext) {
   chownSync(data, other, process.getgid?.() || 1);
   process.chdir(code);
   t.after(() => { process.chdir(before); rmSync(root, { recursive: true, force: true }); });
-  const install = (user: string) => writeFileSync(join(units, 'bridge.service'), `[Service]
+  const install = (user: string, directory = data) => writeFileSync(join(units, 'bridge.service'), `[Service]
 User=${user}
 Group=bridge
-WorkingDirectory=${code}
+WorkingDirectory=${directory}
 EnvironmentFile=/etc/bridge.env
 # ExecStart=/not/this serve
 ExecStart=/usr/bin/node ${code}/dist/cli.js serve
@@ -48,10 +48,16 @@ test('root is given the command that runs in the environment of the installed se
   install('bridge');
   const expected = `  systemd-run --pty --wait --collect --uid=bridge --gid=bridge \\
     --property=EnvironmentFile=/etc/bridge.env \\
-    --working-directory=${code} /usr/bin/node dist/cli.js setup --telegram`;
+    --working-directory=${data} /usr/bin/node ${code}/dist/cli.js setup --telegram`;
   for (const env of [{ DATA_DIR: data }, {}, { DATA_DIR: '' }]) assert.ok(refuseRoot(['setup', '--telegram'], env, 0, units)?.includes(expected), JSON.stringify(env));
   assert.ok(refuseRoot(['schedule', 'now', 'costs $HOME'], {}, 0, units)?.endsWith(` schedule now 'costs $$HOME'`), 'systemd would replace a single $');
   assert.equal(refuseRoot(['doctor'], { DATA_DIR: code + '/mine' }, 0, units), undefined, 'a separate instance of root\'s own');
+  process.chdir(data);
+  assert.ok(refuseRoot(['doctor'], {}, 0, units), 'inside the data directory');
+  process.chdir(units);
+  assert.equal(refuseRoot(['doctor'], {}, 0, units), undefined, 'somewhere else');
+  install('bridge', units);
+  assert.ok(refuseRoot(['doctor'], {}, 0, units), 'where the service of an older installation works');
   install('root');
   assert.equal(refuseRoot(['doctor'], { DATA_DIR: data }, 0, units), undefined, 'a service that runs as root');
 });
