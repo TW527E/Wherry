@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { readFile, writeFile, chmod } from 'node:fs/promises';
+import { refuseRoot } from './account.js';
 import type { AppConfig } from './config.js';
 import { readDotenv, type ConfigFile } from './config-file.js';
 import { DATABASE_VERSION } from './migrations.js';
@@ -47,6 +48,8 @@ async function main(): Promise<number> {
   if (!command || command === 'help' || command === '--help' || command === '-h') { console.log(usage); return 0; }
   // The environment proper, before .env joins it: setup and the bot may move that away.
   const env = { ...process.env }, interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const refusal = refuseRoot(argv, env);
+  if (refusal) { console.error(refusal); return 1; }
   let start = command === 'serve';
   if (command === 'setup') {
     if (!interactive) throw new Error('setup asks questions, so run it in a terminal');
