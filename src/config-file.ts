@@ -40,6 +40,12 @@ export function readConfigFile(env: NodeJS.ProcessEnv = process.env): ConfigFile
   return parseConfig(source, path);
 }
 
+/** DATA_DIR as `loadConfig` will find it, or undefined when nothing sets it. */
+export function dataDirectory(env: NodeJS.ProcessEnv): string | undefined {
+  const all = { ...readDotenv().values, ...env };
+  return all.DATA_DIR || readConfigFile(all)?.settings.get('DATA_DIR')?.value || undefined;
+}
+
 export function parseConfig(source: string, path: string): ConfigFile {
   const settings: ConfigFile['settings'] = new Map();
   const collect = (table: object, parents: string[]): void => {

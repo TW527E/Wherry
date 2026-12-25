@@ -166,6 +166,14 @@ sudo journalctl -u crosspost-bridge.service -f
 sudo systemctl restart crosspost-bridge.service
 ```
 
+**不要直接用 root 執行 Wherry 自己的命令**（`install.sh` 不受影響）：root 寫的檔案 `crosspost` 打不開，服務會起不來。誤用 root 時程式會先停下來，什麼都不寫，並印出可以直接貼上的命令。如果以前已經用 root 跑過，日誌出現 `EACCES` 或 `unable to open database file`，就把檔案還給服務帳號：
+
+```bash
+sudo chown -R crosspost:crosspost /var/lib/crosspost-bridge
+sudo ls -l /opt/Twitter-Sharkey-Bluesky/wherry.toml   # 有這個檔案的話，是 root 誤寫在程式目錄的，請移走
+sudo systemctl restart crosspost-bridge.service
+```
+
 若看到 `DATA_DIR is already in use`，表示服務或另一個 CLI 正在使用同一資料目錄；先用 `systemctl status`／`ps` 核對，不要手動刪 `runtime_lock` 或 SQLite。若 Node 不是裝在 unit 裡寫的路徑，重跑 `sudo bash deploy/install.sh update`（會把偵測到的 node 絕對路徑重寫進 `ExecStart`），或手動改 unit 該行後 `daemon-reload`。注意：node 必須裝在系統路徑（如 NodeSource 的 `/usr/bin/node`）；unit 有 `ProtectHome=true`，放在 `/home` 底下的 node（例如 nvm）無法被執行。
 
 systemd unit 使用 `ProtectSystem=strict`，只允許 `/var/lib/crosspost-bridge` 寫入；不設 `PrivateNetwork`，因為平台 API、Telegram、媒體與 X 讀取都需要出站網路。若主機的 systemd 版本不支援某項沙盒設定，先用 `systemd-analyze verify /etc/systemd/system/crosspost-bridge.service` 找出確切錯誤，再做最小化 drop-in 調整；不要直接移除所有隔離設定。
