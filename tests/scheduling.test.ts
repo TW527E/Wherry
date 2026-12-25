@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { createRuntime, createWeb } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
+import { pruneMedia } from '../src/media.js';
 import { prepareVideo } from '../src/video.js';
 
 const headers = { 'content-type': 'application/json' };
@@ -46,6 +47,28 @@ test('a manual X copy of a scheduled thread is recognised as its mirror', async 
   const candidates = runtime.store.mirrors(new Date(Date.now() + 1000).toISOString());
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0]!.post.text, '今天的更新，第一段內容在這裡\n第二段內容接著說明細節');
+});
+
+test('the picture of a scheduled post is still there after the data directory has moved', async t => {
+  const before = mkdtempSync(join(tmpdir(), 'wherry-moved-')), after = `${before}-new`;
+  t.after(() => { for (const directory of [before, after]) rmSync(directory, { recursive: true, force: true }); });
+  const open = (directory: string) => createRuntime(loadConfig({ DATA_DIR: directory, DESTINATIONS: 'telegram' }));
+  const image = await png('red');
+  let runtime = open(before), app = await createWeb(runtime);
+  const payload = { dueAt: later, text: '/media/uploads/ 只是文字', images: [{ data: image }] };
+  const { id } = (await app.inject({ method: 'POST', url: '/api/schedule', headers, payload })).json();
+  await app.close(); await runtime.stop();
+  renameSync(before, after);
+  runtime = open(after); app = await createWeb(runtime);
+  const [file] = [...runtime.store.mediaInUse()];
+  assert.ok(file?.startsWith(join(after, 'media', 'uploads')), file);
+  utimesSync(file!, 0, 0);
+  await pruneMedia(after, runtime.store.mediaInUse(), Date.now());
+  assert.ok(existsSync(file!), 'housekeeping knows it is still needed');
+  assert.equal((await app.inject(`/api/scheduled/${encodeURIComponent(id)}/0/0`)).rawPayload.toString('base64'), image);
+  assert.equal(runtime.store.batchPosts(id)[0]!.post.text, '/media/uploads/ 只是文字');
+  assert.ok(runtime.store.mirrors(new Date(Date.now() + 1000).toISOString()).every(mirror => mirror.post.attachments[0]!.path === file));
+  await app.close(); await runtime.stop();
 });
 
 test('editing replaces the scheduled post in one step and refuses one that already went out', async t => {

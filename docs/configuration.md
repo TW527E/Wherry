@@ -70,11 +70,11 @@
   docker compose stop bridge
   docker compose run --rm bridge node dist/cli.js setup --telegram && docker compose up -d bridge
   # systemd（路徑依你的安裝調整）
-  sudo systemctl stop crosspost-bridge.service
-  sudo systemd-run --pty --wait --collect --uid=crosspost --gid=crosspost \
-    --property=EnvironmentFile=/etc/crosspost-bridge/crosspost-bridge.env \
-    --working-directory=/opt/Twitter-Sharkey-Bluesky /usr/bin/node dist/cli.js setup --telegram
-  sudo systemctl restart crosspost-bridge.service
+  sudo systemctl stop wherry.service
+  sudo systemd-run --pty --wait --collect --uid=wherry --gid=wherry \
+    --property=EnvironmentFile=/etc/wherry/wherry.env \
+    --working-directory=/var/lib/wherry /usr/bin/node /opt/Wherry/dist/cli.js setup --telegram
+  sudo systemctl restart wherry.service
   ```
 
 **preview 不是離線沙盒。** 它使用模擬 publisher，不送出平台貼文、互動提醒與告警；但已啟用的來源仍會連網讀取，媒體可能下載，本機基準、批次與模擬送出狀態仍會保存。用 `serve` 啟動且 `TELEGRAM_POLL_COMMANDS=true` 時，機器人也會接收並回覆指令與設定選單。需要完全離線時，停用所有來源及 Telegram，且不要執行 `login`／`import-session` 等會連線的命令。
@@ -299,7 +299,7 @@ X 的影片來源取自已登入頁面收到的 GraphQL 回應：X 自己的播�
 ### Bluesky
 
 1. 登入 [Bluesky 官方 App](https://bsky.app/)，到設定中的 **App passwords／應用程式密碼**；也可直接開 [官方入口](https://bsky.app/settings/app-passwords)。選單位置可能隨版本調整。
-2. 建立一組專供本工具使用的 app password，名稱可用 `crosspost-bridge`。不需要為本工具啟用私訊存取。
+2. 建立一組專供本工具使用的 app password，名稱可用 `wherry`。不需要為本工具啟用私訊存取。
 3. 將它保存在密碼管理器及私密設定檔的 `BLUESKY_APP_PASSWORD`；不要填 Bluesky 主密碼。
 4. `BLUESKY_IDENTIFIER` 填同一帳戶的完整 handle（例如 `your-handle.bsky.social`，這只是佔位示例）或 DID；使用 email 時請核對 bootstrap 服務。
 5. 若懷疑外洩，在官方 App 撤銷這組 app password、建立新的並重新啟動服務，不必把其他用途的密碼一併共用。
@@ -367,7 +367,7 @@ npm run cli -- export-session
 <a id="docker"></a>
 ## Docker 部署
 
-[Dockerfile](../Dockerfile) 使用 Node 24、內建 Chromium 與 FFmpeg，以非 root `bridge` 使用者執行；[Compose](../docker-compose.yml) 將主機 `./data` 掛載到容器 `/app/data`，主機端連接埠限制在 loopback。這與 systemd 的專用 `crosspost` 使用者是兩種不同部署方式，不要混用資料目錄。
+[Dockerfile](../Dockerfile) 使用 Node 24、內建 Chromium 與 FFmpeg，以非 root `bridge` 使用者執行；[Compose](../docker-compose.yml) 將主機 `./data` 掛載到容器 `/app/data`，主機端連接埠限制在 loopback。這與 systemd 的專用 `wherry` 使用者是兩種不同部署方式，不要混用資料目錄。
 
 1. 在受保護的專案目錄把 `.env.example` 複製成 `.env`，只改兩項：容器內的服務需讓埠映射可達，將 `HOST` 設為 `0.0.0.0`，並產生至少 32 字元的 `WEB_TOKEN`。其他設定留著註解，之後都在機器人裡完成；寫在 `.env` 的項目機器人改不了。主機端仍維持 Compose 的 `127.0.0.1:3000:3000`，不要改成公開埠。
 2. Compose 會覆寫 `DATA_DIR=/app/data`、`X_BROWSER=auto`、`CHROMIUM_PATH=/usr/bin/chromium`。`X_PROFILE_DIR` 與 `X_SESSION_FILE` 留空即可跟隨資料目錄；不要填主機的 macOS／Windows 路徑。

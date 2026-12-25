@@ -357,7 +357,7 @@ X 瀏覽器不走這個通道，另有網域與唯讀方法限制。
 <a id="deploy"></a>
 ## 部署（Oracle ARM64 / Debian）
 
-**systemd**：用部署腳本，先 `--dry-run` 看它會做什麼。更新前會自動備份資料目錄；完整說明見 [`deploy/README.md`](deploy/README.md)。
+**systemd**：把程式碼放在 `/opt/Wherry`，在那裡用部署腳本安裝；先加 `--dry-run` 看它會做什麼。更新用 `git pull` 和 `sudo bash deploy/install.sh update`，舊名稱的安裝會[自動換成新名稱](deploy/README.md#rename)。更新前會自動備份資料目錄；完整說明見 [`deploy/README.md`](deploy/README.md)。
 
 ```bash
 sudo bash deploy/install.sh install --dry-run

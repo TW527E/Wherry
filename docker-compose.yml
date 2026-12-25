@@ -1,7 +1,7 @@
 services:
   bridge:
     build: .
-    image: crosspost-bridge:local
+    image: wherry:local
     restart: unless-stopped
     env_file: .env
     environment:

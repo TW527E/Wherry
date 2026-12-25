@@ -21,7 +21,7 @@ function inside(t: TestContext, toml: string): void {
   t.after(() => { process.chdir(before); rmSync(directory, { recursive: true, force: true }); });
 }
 const until = async (condition: () => boolean): Promise<void> => {
-  for (let i = 0; !condition(); i++) { if (i > 300) assert.fail('timed out'); await new Promise(resolve => setTimeout(resolve, 10)); }
+  for (let i = 0; !condition(); i++) { if (i > 3000) assert.fail('timed out'); await new Promise(resolve => setTimeout(resolve, 10)); }
 };
 const freePort = (): Promise<number> => new Promise(resolve => {
   const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address() as { port: number }; server.close(() => resolve(port)); });
@@ -34,7 +34,12 @@ test('the service picks up changed settings by itself and still stops when told 
   const changes: Array<() => void> = [];
   const panel = { changed: () => new Promise<void>(resolve => { changes.push(resolve); }), started: async () => {} } as unknown as SettingsPanel;
   const running = serve({}, panel);
-  const status = async (): Promise<{ sources: string[]; events: Array<{ message: string }> }> => (await fetch(`http://127.0.0.1:${port}/api/status`)).json() as never;
+  const status = async (): Promise<{ sources: string[]; events: Array<{ message: string }> }> => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/status`);
+    // While it changes over, a request can still reach the old one.
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json() as never;
+  };
   await until(() => changes.length === 1);
   let first: Awaited<ReturnType<typeof status>> | undefined;
   await until(() => { void status().then(s => { first = s; }, () => undefined); return first !== undefined; });

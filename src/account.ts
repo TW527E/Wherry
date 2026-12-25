@@ -23,14 +23,17 @@ export function refuseRoot(args: string[], env: NodeJS.ProcessEnv, uid = process
   if (process.platform !== 'linux' || uid !== 0) return undefined;
   const dataDir = dataDirectory(env);
   const directory = resolve(dataDir ?? 'data');
-  // Without a DATA_DIR this is not the service's data yet, but settings written here are the first ones it reads.
-  const service = services(units).find(unit => dataDir ? unit.ReadWritePaths!.split(' ').includes(directory)
-    : unit.WorkingDirectory === process.cwd() || unit.ExecStart!.split(' ')[1] === program);
+  // Without a DATA_DIR, running the service's program or working in one of its directories is meant for the service too.
+  const service = services(units).find(unit => {
+    const script = unit.ExecStart!.split(' ')[1]!;
+    return dataDir ? unit.ReadWritePaths!.split(' ').includes(directory)
+      : script === program || [unit.WorkingDirectory, resolve(script, '../..')].includes(process.cwd());
+  });
   const owner = statSync(directory, { throwIfNoEntry: false });
   if (service ? service.User === 'root' : !owner?.uid) return undefined;
   if (service) {
     // systemd expands `$` in the command it is given.
-    const command = [service.ExecStart!.split(' ')[0]!, 'dist/cli.js', ...args].map(word => quote(word.replaceAll('$', '$$$$')));
+    const command = [...service.ExecStart!.split(' ').slice(0, 2), ...args].map(word => quote(word.replaceAll('$', '$$$$')));
     return `先停下來：Wherry 的服務用 ${service.User} 帳號執行，你現在是 root。
 root 寫的檔案 ${service.User} 打不開，服務會因此無法啟動。請改用這個命令：
 

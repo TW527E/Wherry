@@ -1,6 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { migrate } from './migrations.js';
 import { normalizeMentionTarget, normalizeXHandle, type MentionTargets } from './mentions.js';
@@ -456,6 +456,21 @@ export class Store {
       const stuck = Number(this.run(`DELETE FROM settings WHERE key GLOB 'seal_stuck:*' AND substr(key,${'seal_stuck:'.length + 1}) IN (SELECT id FROM batches WHERE state<>'open')`).changes);
       const choices = Number(this.run(`DELETE FROM settings WHERE key GLOB 'review_choices:*' AND substr(key,${'review_choices:'.length + 1}) NOT IN (SELECT id FROM batches WHERE state IN ('review','open'))`).changes);
       return { events, settings: plans + stuck + choices };
+    });
+  }
+  /** Uploads are recorded with their full path. When the data directory has moved, `directory` is where they are now. */
+  followUploads(directory: string): void {
+    const moved = (key: string, value: unknown): unknown => {
+      const name = key === 'path' && typeof value === 'string' && /\/media\/uploads\/([0-9a-f]{64}\.\w+)$/.exec(value)?.[1];
+      return name ? join(directory, name) : value;
+    };
+    this.transaction(() => {
+      for (const table of ['posts', 'mirrors']) {
+        for (const row of this.all(`SELECT rowid AS id,payload FROM ${table} WHERE instr(payload,'/media/uploads/')`)) {
+          const payload = JSON.stringify(JSON.parse(String(row.payload), moved));
+          if (payload !== row.payload) this.run(`UPDATE ${table} SET payload=? WHERE rowid=?`, payload, Number(row.id));
+        }
+      }
     });
   }
   mediaInUse(): Set<string> {
